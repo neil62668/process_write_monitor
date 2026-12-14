@@ -7,6 +7,8 @@ import psutil
 import wx
 import wx.adv
 
+ACTIVE_HOLD_SECONDS = 5.0  # 保留最近 5 秒內有讀寫活動的程序與服務
+
 
 def is_admin() -> bool:
     """檢查目前程序是否具有 Windows 系統管理員權限"""
@@ -53,8 +55,60 @@ def format_rate(bytes_per_sec: float) -> str:
     return f"{bytes_per_sec:.0f} B/s"
 
 
-def create_status_icon(is_alert: bool) -> wx.Icon:
-    """動態產生綠色（正常）或紅色（超過警報上限）系統匣圖示"""
+def format_size(num_bytes: float) -> str:
+    """將位元組數量轉換為易讀的累積容量字串"""
+    if num_bytes < 0:
+        num_bytes = 0.0
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024 ** 3):.2f} GB"
+    if num_bytes >= 1024**2:
+        return f"{num_bytes / (1024 ** 2):.2f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes:.0f} B"
+
+
+def get_process_open_files_summary(proc: psutil.Process, max_items: int = 2) -> str:
+    """取得程序目前開啟的檔案完整路徑摘要"""
+    try:
+        open_files = proc.open_files()
+        if not open_files:
+            return "-"
+        paths = []
+        for f in open_files:
+            p = getattr(f, "path", None)
+            if p and p not in paths:
+                paths.append(p)
+        if not paths:
+            return "-"
+        shown = paths[:max_items]
+        extra = len(paths) - len(shown)
+        suffix = f" (+{extra})" if extra > 0 else ""
+        return "; ".join(shown) + suffix
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return "-"
+
+
+def get_base_dir() -> str:
+    """取得程式或執行檔所在目錄"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_resource_candidates(filename: str) -> list[str]:
+    """依優先順序回傳內嵌資源與本機檔案的候選路徑"""
+    candidates: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, filename))
+    candidates.append(os.path.join(get_base_dir(), filename))
+    candidates.append(os.path.join(os.getcwd(), filename))
+    return candidates
+
+
+def create_fallback_status_icon(is_alert: bool) -> wx.Icon:
+    """找不到外部或內嵌 ICO 時的備援動態圓點圖示"""
     size = 16
     bitmap = wx.Bitmap(size, size)
     dc = wx.MemoryDC(bitmap)
@@ -76,21 +130,41 @@ def create_status_icon(is_alert: bool) -> wx.Icon:
     return icon
 
 
-class VirtualProcessListCtrl(wx.ListCtrl):
-    """採用 wx.LC_VIRTUAL 的高效能虛擬列表，僅繪製可見範圍內的列"""
+def create_status_icon(is_alert: bool) -> wx.Icon:
+    """載入 disk-green.ico（正常）或 disk-red.ico（警報），找不到時自動退回備援圖示"""
+    ico_name = "disk-red.ico" if is_alert else "disk-green.ico"
+    for path in get_resource_candidates(ico_name):
+        if os.path.isfile(path):
+            icon = wx.Icon(path, wx.BITMAP_TYPE_ICO)
+            if icon.IsOk():
+                return icon
+    return create_fallback_status_icon(is_alert=is_alert)
 
-    def __init__(self, parent, columns):
+
+class VirtualDataListCtrl(wx.ListCtrl):
+    """通用高效能虛擬列表，支援動態增減欄位與超標列高亮"""
+
+    def __init__(self, parent, columns: list[tuple[str, int, int, str]]):
         super().__init__(
             parent,
             style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
         )
         self.rows: list[dict] = []
+        self.col_keys: list[str] = []
         self.alert_attr = wx.ItemAttr()
         self.alert_attr.SetBackgroundColour(wx.Colour(254, 226, 226))
         self.alert_attr.SetTextColour(wx.Colour(153, 27, 27))
 
-        for idx, (col_name, width, fmt) in enumerate(columns):
+        self.set_columns(columns)
+
+    def set_columns(self, columns: list[tuple[str, int, int, str]]):
+        self.Freeze()
+        self.DeleteAllColumns()
+        self.col_keys = []
+        for idx, (col_name, width, fmt, key) in enumerate(columns):
             self.InsertColumn(idx, col_name, format=fmt, width=width)
+            self.col_keys.append(key)
+        self.Thaw()
 
     def set_rows(self, rows: list[dict]):
         self.rows = rows
@@ -101,50 +175,32 @@ class VirtualProcessListCtrl(wx.ListCtrl):
             self.Refresh()
 
     def OnGetItemText(self, item: int, column: int) -> str:
-        if item < 0 or item >= len(self.rows):
+        if item < 0 or item >= len(self.rows) or column >= len(self.col_keys):
             return ""
-        r = self.rows[item]
-        if column == 0:
-            return r["name"]
-        if column == 1:
-            return str(r["pid"])
-        if column == 2:
-            return r["status"]
-        if column == 3:
-            return r["username"]
-        if column == 4:
-            return r["cpu_str"]
-        if column == 5:
-            return r["mem_str"]
-        if column == 6:
-            return r["read_str"]
-        if column == 7:
-            return r["write_str"]
-        if column == 8:
-            return r["total_str"]
-        return ""
+        val = self.rows[item].get(self.col_keys[column], "")
+        return str(val)
 
     def OnGetItemAttr(self, item: int):
-        if 0 <= item < len(self.rows) and self.rows[item]["alert"]:
+        if 0 <= item < len(self.rows) and self.rows[item].get("alert"):
             return self.alert_attr
         return None
 
 
 class SSDTrayIcon(wx.adv.TaskBarIcon):
-    """右下角系統匣圖示（快取綠/紅圖示避免重複建立）"""
+    """右下角系統匣圖示"""
 
     ID_RESTORE = wx.NewIdRef()
     ID_ADMIN = wx.NewIdRef()
     ID_EXIT = wx.NewIdRef()
 
-    def __init__(self, frame: "SSDTaskManagerFrame"):
+    def __init__(self, frame: "ProcessWriteMonitorFrame"):
         super().__init__()
         self.frame = frame
         self.icon_normal = create_status_icon(is_alert=False)
         self.icon_alert = create_status_icon(is_alert=True)
         self.current_alert = None
         self.last_tooltip = ""
-        self.update_state(is_alert=False, tooltip="SSD 監測工具 - 正常")
+        self.update_state(is_alert=False, tooltip="程序寫入監測工具 - 正常")
 
         self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, self.on_restore)
         self.Bind(wx.EVT_MENU, self.on_restore, id=self.ID_RESTORE)
@@ -177,33 +233,63 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         self.frame.force_close()
 
 
-class SSDTaskManagerFrame(wx.Frame):
-    """Windows 工作管理員風格的 SSD 讀/寫監測主視窗"""
+class ProcessWriteMonitorFrame(wx.Frame):
+    """上下分割視窗：直接監測各程序與服務的磁碟寫入速率與累積寫入"""
 
-    COLUMNS = [
-        ("程序名稱 (Name)", 210, wx.LIST_FORMAT_LEFT),
-        ("PID", 75, wx.LIST_FORMAT_RIGHT),
-        ("狀態 (Status)", 95, wx.LIST_FORMAT_LEFT),
-        ("使用者名稱", 145, wx.LIST_FORMAT_LEFT),
-        ("CPU", 75, wx.LIST_FORMAT_RIGHT),
-        ("記憶體 (Memory)", 115, wx.LIST_FORMAT_RIGHT),
-        ("磁碟讀取", 115, wx.LIST_FORMAT_RIGHT),
-        ("磁碟寫入", 115, wx.LIST_FORMAT_RIGHT),
-        ("磁碟總計", 115, wx.LIST_FORMAT_RIGHT),
+    BASE_PROC_COLUMNS = [
+        ("程序名稱 (Name)", 190, wx.LIST_FORMAT_LEFT, "name"),
+        ("PID", 65, wx.LIST_FORMAT_RIGHT, "pid"),
+        ("狀態 (Status)", 85, wx.LIST_FORMAT_LEFT, "status"),
+        ("使用者名稱", 135, wx.LIST_FORMAT_LEFT, "username"),
+        ("CPU", 65, wx.LIST_FORMAT_RIGHT, "cpu_str"),
+        ("記憶體", 100, wx.LIST_FORMAT_RIGHT, "mem_str"),
+        ("磁碟讀取", 105, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 105, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("磁碟總計", 105, wx.LIST_FORMAT_RIGHT, "total_str"),
+        ("累積寫入", 115, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
+    OPEN_FILE_PROC_COL = ("開啟檔案路徑", 320, wx.LIST_FORMAT_LEFT, "open_files")
+
+    BASE_SVC_COLUMNS = [
+        ("服務名稱 (Service)", 155, wx.LIST_FORMAT_LEFT, "svc_name"),
+        ("顯示名稱 (Display Name)", 200, wx.LIST_FORMAT_LEFT, "display_name"),
+        ("服務狀態", 85, wx.LIST_FORMAT_LEFT, "svc_status"),
+        ("啟動類型", 85, wx.LIST_FORMAT_LEFT, "start_type"),
+        ("PID", 65, wx.LIST_FORMAT_RIGHT, "pid_str"),
+        ("宿主程序", 120, wx.LIST_FORMAT_LEFT, "proc_name"),
+        ("CPU", 60, wx.LIST_FORMAT_RIGHT, "cpu_str"),
+        ("記憶體", 90, wx.LIST_FORMAT_RIGHT, "mem_str"),
+        ("磁碟讀取", 95, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 95, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("磁碟總計", 95, wx.LIST_FORMAT_RIGHT, "total_str"),
+        ("累積寫入", 110, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
+    ]
+    OPEN_FILE_SVC_COL = ("開啟檔案路徑", 300, wx.LIST_FORMAT_LEFT, "open_files")
 
     def __init__(self):
         style = wx.DEFAULT_FRAME_STYLE | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX | wx.RESIZE_BORDER
-        super().__init__(None, title="SSD 讀/寫程序監測工具 (Task Manager)", size=(1060, 660), style=style)
+        super().__init__(None, title="程序大量寫入監測工具", size=(1360, 780), style=style)
 
         self.admin_mode = is_admin()
+        self.frame_icon_normal = create_status_icon(is_alert=False)
+        self.frame_icon_alert = create_status_icon(is_alert=True)
+        self.SetIcon(self.frame_icon_normal)
+
         self.prev_io_map: dict[int, tuple[float, int, int]] = {}
+        self.cum_write_map: dict[int, float] = {}
+        self.last_active_map: dict[int, float] = {}
         self.proc_cache: dict[int, psutil.Process] = {}
-        self.sort_col = 8
-        self.sort_desc = True
-        self.c_drive_warned = False
+
+        self.proc_sort_col = 7  # 預設依「磁碟寫入」由高到低排序
+        self.proc_sort_desc = True
+        self.svc_sort_col = 9  # 預設依「磁碟寫入」由高到低排序
+        self.svc_sort_desc = True
+
+        self.poll_interval_sec = 2
+        self.show_open_files = False
         self.is_exiting = False
         self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
         self.lock = threading.Lock()
         self.last_badge_alert = None
 
@@ -213,13 +299,23 @@ class SSDTaskManagerFrame(wx.Frame):
 
         self.Bind(wx.EVT_ICONIZE, self.on_minimize)
         self.Bind(wx.EVT_CLOSE, self.on_close)
-        self.list_ctrl.Bind(wx.EVT_LIST_COL_CLICK, self.on_col_click)
+        self.proc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_proc_col_click)
+        self.svc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_svc_col_click)
 
-        wx.CallAfter(self._check_c_drive_uac_if_needed)
-
-        # 啟動背景採集執行緒，完全不阻塞 UI 拖曳與操作
         self.worker_thread = threading.Thread(target=self._background_poll_loop, daemon=True)
         self.worker_thread.start()
+
+    def _get_current_proc_columns(self, include_open_files: bool) -> list[tuple[str, int, int, str]]:
+        cols = list(self.BASE_PROC_COLUMNS)
+        if include_open_files:
+            cols.append(self.OPEN_FILE_PROC_COL)
+        return cols
+
+    def _get_current_svc_columns(self, include_open_files: bool) -> list[tuple[str, int, int, str]]:
+        cols = list(self.BASE_SVC_COLUMNS)
+        if include_open_files:
+            cols.append(self.OPEN_FILE_SVC_COL)
+        return cols
 
     def _build_ui(self):
         panel = wx.Panel(self)
@@ -228,23 +324,35 @@ class SSDTaskManagerFrame(wx.Frame):
         top_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "監測設定與權限控制")
         row1 = wx.BoxSizer(wx.HORIZONTAL)
 
-        drives = self._get_available_drives()
-        row1.Add(wx.StaticText(panel, label="目標 SSD 磁碟："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.drive_choice = wx.Choice(panel, choices=drives)
-        if "C:\\" in drives:
-            self.drive_choice.SetStringSelection("C:\\")
-        elif drives:
-            self.drive_choice.SetSelection(0)
-        self.drive_choice.Bind(wx.EVT_CHOICE, self.on_drive_changed)
-        row1.Add(self.drive_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 18)
-
-        row1.Add(wx.StaticText(panel, label="讀/寫警報上限："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.threshold_input = wx.TextCtrl(panel, value="500", size=(85, -1))
+        row1.Add(wx.StaticText(panel, label="寫入警報上限："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.threshold_input = wx.TextCtrl(panel, value="500", size=(75, -1))
         row1.Add(self.threshold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 
-        self.unit_choice = wx.Choice(panel, choices=["KB/s", "MB/s", "GB/s"])
+        self.unit_choice = wx.Choice(panel, choices=["KB/s", "MB/s"])
         self.unit_choice.SetSelection(1)
-        row1.Add(self.unit_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 18)
+        row1.Add(self.unit_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        row1.Add(wx.StaticText(panel, label="週期 (秒)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.interval_spin = wx.SpinCtrl(
+            panel,
+            value="2",
+            min=1,
+            max=3600,
+            initial=2,
+            size=(70, -1),
+        )
+        self.interval_spin.Bind(wx.EVT_SPINCTRL, self.on_interval_changed)
+        self.interval_spin.Bind(wx.EVT_TEXT, self.on_interval_changed)
+        row1.Add(self.interval_spin, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        self.open_files_chk = wx.CheckBox(panel, label="顯示程序正在開啟的檔案")
+        self.open_files_chk.SetValue(False)
+        self.open_files_chk.Bind(wx.EVT_CHECKBOX, self.on_toggle_open_files)
+        row1.Add(self.open_files_chk, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        self.reset_cum_btn = wx.Button(panel, label="重設累積寫入")
+        self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
+        row1.Add(self.reset_cum_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
         self.admin_btn = wx.Button(panel, label="使用管理員權限重啟工具")
         self.admin_btn.Bind(wx.EVT_BUTTON, self.on_admin_btn_click)
@@ -253,36 +361,77 @@ class SSDTaskManagerFrame(wx.Frame):
         top_box.Add(row1, 0, wx.ALL | wx.EXPAND, 8)
         main_sizer.Add(top_box, 0, wx.ALL | wx.EXPAND, 8)
 
-        summary_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.summary_label = wx.StaticText(panel, label="正在初始化 SSD I/O 數據...")
-        font = self.summary_label.GetFont()
+        status_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.status_info_label = wx.StaticText(panel, label="正在初始化程序寫入監測...")
+        font = self.status_info_label.GetFont()
         font.MakeBold()
-        self.summary_label.SetFont(font)
-        summary_sizer.Add(self.summary_label, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.status_info_label.SetFont(font)
+        status_sizer.Add(self.status_info_label, 1, wx.ALIGN_CENTER_VERTICAL)
 
         self.status_badge = wx.StaticText(panel, label=" 狀態：正常 ")
         self.status_badge.SetBackgroundColour(wx.Colour(22, 163, 74))
         self.status_badge.SetForegroundColour(wx.WHITE)
         self.status_badge.SetFont(font)
-        summary_sizer.Add(self.status_badge, 0, wx.ALIGN_CENTER_VERTICAL)
-        main_sizer.Add(summary_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        status_sizer.Add(self.status_badge, 0, wx.ALIGN_CENTER_VERTICAL)
+        main_sizer.Add(status_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
-        self.list_ctrl = VirtualProcessListCtrl(panel, self.COLUMNS)
-        main_sizer.Add(self.list_ctrl, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        self.splitter = wx.SplitterWindow(panel, style=wx.SP_LIVE_UPDATE | wx.SP_3DSASH)
+        self.splitter.SetMinimumPaneSize(140)
+
+        top_pane = wx.Panel(self.splitter)
+        top_pane_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.proc_header_label = wx.StaticText(
+            top_pane,
+            label=f"【一般程序 (Processes - 最近 {int(ACTIVE_HOLD_SECONDS)} 秒內活動)】",
+        )
+        self.proc_header_label.SetFont(font)
+        top_pane_sizer.Add(self.proc_header_label, 0, wx.BOTTOM, 4)
+        self.proc_list = VirtualDataListCtrl(top_pane, self._get_current_proc_columns(False))
+        top_pane_sizer.Add(self.proc_list, 1, wx.EXPAND)
+        top_pane.SetSizer(top_pane_sizer)
+
+        bottom_pane = wx.Panel(self.splitter)
+        bottom_pane_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.svc_header_label = wx.StaticText(
+            bottom_pane,
+            label=f"【系統服務 (Windows Services - 最近 {int(ACTIVE_HOLD_SECONDS)} 秒內活動)】",
+        )
+        self.svc_header_label.SetFont(font)
+        bottom_pane_sizer.Add(self.svc_header_label, 0, wx.TOP | wx.BOTTOM, 4)
+        self.svc_list = VirtualDataListCtrl(bottom_pane, self._get_current_svc_columns(False))
+        bottom_pane_sizer.Add(self.svc_list, 1, wx.EXPAND)
+        bottom_pane.SetSizer(bottom_pane_sizer)
+
+        self.splitter.SplitHorizontally(top_pane, bottom_pane, sashPosition=310)
+        main_sizer.Add(self.splitter, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
         panel.SetSizer(main_sizer)
 
-    def _get_available_drives(self) -> list[str]:
-        drives = []
-        for part in psutil.disk_partitions(all=False):
-            if "fixed" in part.opts.lower() or os.path.exists(part.mountpoint):
-                drives.append(part.mountpoint)
-        if not drives:
-            drives = ["C:\\"]
-        return sorted(set(drives))
+    def on_reset_cum_write(self, event):
+        with self.lock:
+            for pid in list(self.cum_write_map.keys()):
+                self.cum_write_map[pid] = 0.0
+        self.wake_event.set()
+
+    def on_toggle_open_files(self, event):
+        enabled = bool(self.open_files_chk.GetValue())
+        with self.lock:
+            self.show_open_files = enabled
+            max_proc_col = len(self._get_current_proc_columns(enabled)) - 1
+            max_svc_col = len(self._get_current_svc_columns(enabled)) - 1
+            if self.proc_sort_col > max_proc_col:
+                self.proc_sort_col = 7
+            if self.svc_sort_col > max_svc_col:
+                self.svc_sort_col = 9
+
+        self.proc_list.set_columns(self._get_current_proc_columns(enabled))
+        self.svc_list.set_columns(self._get_current_svc_columns(enabled))
+        self.proc_list.set_rows([])
+        self.svc_list.set_rows([])
+        self.wake_event.set()
 
     def _update_title_and_admin_ui(self):
         role_text = "系統管理員" if self.admin_mode else "一般權限"
-        self.SetTitle(f"SSD 讀/寫程序監測工具 [{role_text}]")
+        self.SetTitle(f"程序大量寫入監測工具 [{role_text}]")
         if self.admin_mode:
             self.admin_btn.SetLabel("目前已是管理員權限")
             self.admin_btn.Enable(False)
@@ -290,19 +439,7 @@ class SSDTaskManagerFrame(wx.Frame):
             self.admin_btn.SetLabel("使用管理員權限重啟工具")
             self.admin_btn.Enable(True)
 
-    def _requires_admin_for_drive(self, drive_path: str) -> bool:
-        norm = os.path.abspath(drive_path).upper()
-        if norm.startswith("C:\\"):
-            return os.path.isdir("C:\\Windows")
-        return False
-
-    def _check_c_drive_uac_if_needed(self):
-        selected_drive = self.drive_choice.GetStringSelection()
-        if self._requires_admin_for_drive(selected_drive) and not self.admin_mode and not self.c_drive_warned:
-            self.c_drive_warned = True
-            self.prompt_and_relaunch_admin(force_prompt=True)
-
-    def prompt_and_relaunch_admin(self, force_prompt: bool = True):
+    def prompt_and_relaunch_admin(self, force_prompt: bool = False):
         if self.admin_mode:
             wx.MessageBox("目前已經以系統管理員權限執行。", "權限狀態", wx.OK | wx.ICON_INFORMATION, self)
             return
@@ -310,8 +447,8 @@ class SSDTaskManagerFrame(wx.Frame):
         if force_prompt:
             dlg = wx.MessageDialog(
                 self,
-                "您目前選擇了 C 磁區（偵測到 Windows 目錄），部分系統程序與磁碟計數器需要系統管理員 (UAC) 權限才能完整存取。\n\n"
-                "請按下「是」或使用工具列中的「使用管理員權限重啟工具」重新啟動。",
+                "部分系統服務與受保護程序需要系統管理員 (UAC) 權限才能完整讀取 I/O 與開啟檔案。\n\n"
+                "是否立即以系統管理員權限重新啟動？",
                 "需要系統管理員權限 (UAC)",
                 wx.YES_NO | wx.ICON_WARNING,
             )
@@ -330,11 +467,18 @@ class SSDTaskManagerFrame(wx.Frame):
                 self,
             )
 
-    def on_drive_changed(self, event):
-        self._check_c_drive_uac_if_needed()
-
     def on_admin_btn_click(self, event):
         self.prompt_and_relaunch_admin(force_prompt=False)
+
+    def on_interval_changed(self, event):
+        try:
+            val = int(self.interval_spin.GetValue())
+            val = max(1, min(3600, val))
+            with self.lock:
+                self.poll_interval_sec = val
+            self.wake_event.set()
+        except Exception:
+            pass
 
     def _get_threshold_bytes_per_sec(self) -> float:
         try:
@@ -348,29 +492,50 @@ class SSDTaskManagerFrame(wx.Frame):
         multiplier = {
             "KB/s": 1024.0,
             "MB/s": 1024.0**2,
-            "GB/s": 1024.0**3,
         }.get(unit, 1024.0**2)
         return val * multiplier
 
-    def on_col_click(self, event):
+    def on_proc_col_click(self, event):
         col = event.GetColumn()
         with self.lock:
-            if col == self.sort_col:
-                self.sort_desc = not self.sort_desc
+            max_col = len(self._get_current_proc_columns(self.show_open_files)) - 1
+            if col < 0 or col > max_col:
+                return
+            if col == self.proc_sort_col:
+                self.proc_sort_desc = not self.proc_sort_desc
             else:
-                self.sort_col = col
-                self.sort_desc = col in (1, 4, 5, 6, 7, 8)
-            current_rows = list(self.list_ctrl.rows)
-            sort_col = self.sort_col
-            sort_desc = self.sort_desc
+                self.proc_sort_col = col
+                self.proc_sort_desc = col in (1, 4, 5, 6, 7, 8, 9)
+            rows = list(self.proc_list.rows)
+            sort_col = self.proc_sort_col
+            sort_desc = self.proc_sort_desc
 
-        if current_rows:
-            current_rows.sort(key=self._get_sort_key(sort_col), reverse=sort_desc)
-            self.list_ctrl.set_rows(current_rows)
+        if rows:
+            rows.sort(key=self._get_proc_sort_key(sort_col), reverse=sort_desc)
+            self.proc_list.set_rows(rows)
+
+    def on_svc_col_click(self, event):
+        col = event.GetColumn()
+        with self.lock:
+            max_col = len(self._get_current_svc_columns(self.show_open_files)) - 1
+            if col < 0 or col > max_col:
+                return
+            if col == self.svc_sort_col:
+                self.svc_sort_desc = not self.svc_sort_desc
+            else:
+                self.svc_sort_col = col
+                self.svc_sort_desc = col in (4, 6, 7, 8, 9, 10, 11)
+            rows = list(self.svc_list.rows)
+            sort_col = self.svc_sort_col
+            sort_desc = self.svc_sort_desc
+
+        if rows:
+            rows.sort(key=self._get_svc_sort_key(sort_col), reverse=sort_desc)
+            self.svc_list.set_rows(rows)
 
     @staticmethod
-    def _get_sort_key(col_idx: int):
-        sort_keys = [
+    def _get_proc_sort_key(col_idx: int):
+        keys = [
             lambda r: r["name"].lower(),
             lambda r: r["pid"],
             lambda r: r["status"],
@@ -380,26 +545,81 @@ class SSDTaskManagerFrame(wx.Frame):
             lambda r: r["read_bps"],
             lambda r: r["write_bps"],
             lambda r: r["total_bps"],
+            lambda r: r["cum_write"],
+            lambda r: r["open_files"].lower(),
         ]
-        return sort_keys[col_idx]
+        return keys[min(col_idx, len(keys) - 1)]
+
+    @staticmethod
+    def _get_svc_sort_key(col_idx: int):
+        keys = [
+            lambda r: r["svc_name"].lower(),
+            lambda r: r["display_name"].lower(),
+            lambda r: r["svc_status"].lower(),
+            lambda r: r["start_type"].lower(),
+            lambda r: r["pid"],
+            lambda r: r["proc_name"].lower(),
+            lambda r: r["cpu"],
+            lambda r: r["mem"],
+            lambda r: r["read_bps"],
+            lambda r: r["write_bps"],
+            lambda r: r["total_bps"],
+            lambda r: r["cum_write"],
+            lambda r: r["open_files"].lower(),
+        ]
+        return keys[min(col_idx, len(keys) - 1)]
+
+    def _collect_windows_services(self) -> list[dict]:
+        """取得所有運行中（有 PID）的 Windows 服務清單"""
+        services = []
+        try:
+            for svc in psutil.win_service_iter():
+                try:
+                    info = svc.as_dict()
+                    pid = info.get("pid") or 0
+                    if pid <= 0:
+                        continue
+                    services.append(
+                        {
+                            "svc_name": info.get("name") or "",
+                            "display_name": info.get("display_name") or "",
+                            "svc_status": info.get("status") or "unknown",
+                            "start_type": info.get("start_type") or "",
+                            "pid": pid,
+                        }
+                    )
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        except Exception:
+            pass
+        return services
 
     def _background_poll_loop(self):
-        """背景執行緒每 1 秒採集系統程序 I/O，不阻塞 UI 主執行緒"""
+        """背景執行緒依設定週期採集，並累計存活 PID 的寫入量"""
         num_cpus = psutil.cpu_count(logical=True) or 1
 
         while not self.stop_event.is_set():
             loop_start = time.monotonic()
             now = loop_start
 
-            current_pids = set(psutil.pids())
-            # 清理已結束程序的快取
-            for stale_pid in [pid for pid in self.proc_cache if pid not in current_pids]:
-                del self.proc_cache[stale_pid]
-                self.prev_io_map.pop(stale_pid, None)
+            with self.lock:
+                include_open_files = self.show_open_files
+                interval_sec = self.poll_interval_sec
 
-            raw_rows = []
-            total_read_bps = 0.0
-            total_write_bps = 0.0
+            services = self._collect_windows_services()
+            service_pids = {s["pid"] for s in services if s["pid"] > 0}
+
+            current_pids = set(psutil.pids())
+            with self.lock:
+                for dead_pid in [pid for pid in self.cum_write_map if pid not in current_pids]:
+                    self.cum_write_map.pop(dead_pid, None)
+            for dead_pid in [pid for pid in self.prev_io_map if pid not in current_pids]:
+                self.prev_io_map.pop(dead_pid, None)
+                self.last_active_map.pop(dead_pid, None)
+                self.proc_cache.pop(dead_pid, None)
+
+            proc_metrics_by_pid: dict[int, dict] = {}
+            active_proc_rows = []
 
             for pid in current_pids:
                 if pid == 0 or self.stop_event.is_set():
@@ -408,7 +628,6 @@ class SSDTaskManagerFrame(wx.Frame):
                     proc = self.proc_cache.get(pid)
                     if proc is None:
                         proc = psutil.Process(pid)
-                        # 首次初始化 cpu_percent 基準
                         proc.cpu_percent(interval=None)
                         self.proc_cache[pid] = proc
 
@@ -419,17 +638,30 @@ class SSDTaskManagerFrame(wx.Frame):
 
                         read_bps = 0.0
                         write_bps = 0.0
+                        write_delta = 0.0
                         if pid in self.prev_io_map:
                             prev_t, prev_r, prev_w = self.prev_io_map[pid]
                             dt = now - prev_t
                             if dt > 0.05:
                                 read_bps = max(0.0, (read_bytes - prev_r) / dt)
-                                write_bps = max(0.0, (write_bytes - prev_w) / dt)
+                                write_delta = max(0.0, write_bytes - prev_w)
+                                write_bps = write_delta / dt
 
                         self.prev_io_map[pid] = (now, read_bytes, write_bytes)
+
+                        with self.lock:
+                            cum_write = self.cum_write_map.get(pid, 0.0) + write_delta
+                            self.cum_write_map[pid] = cum_write
+
                         total_bps = read_bps + write_bps
-                        total_read_bps += read_bps
-                        total_write_bps += write_bps
+
+                        if read_bps > 0.0 or write_bps > 0.0:
+                            self.last_active_map[pid] = now
+
+                        last_act = self.last_active_map.get(pid)
+                        if last_act is None or (now - last_act) > ACTIVE_HOLD_SECONDS:
+                            self.last_active_map.pop(pid, None)
+                            continue
 
                         name = proc.name() or f"PID {pid}"
                         status = str(proc.status() or "running")
@@ -441,83 +673,153 @@ class SSDTaskManagerFrame(wx.Frame):
                         cpu_val = float(proc.cpu_percent(interval=None)) / num_cpus
                         mem_bytes = float(proc.memory_info().rss)
 
-                    raw_rows.append(
-                        {
-                            "name": name,
-                            "pid": pid,
-                            "status": status,
-                            "username": username,
-                            "cpu": cpu_val,
-                            "cpu_str": f"{cpu_val:.1f}%",
-                            "mem": mem_bytes,
-                            "mem_str": format_rate(mem_bytes).replace("/s", ""),
-                            "read_bps": read_bps,
-                            "read_str": format_rate(read_bps),
-                            "write_bps": write_bps,
-                            "write_str": format_rate(write_bps),
-                            "total_bps": total_bps,
-                            "total_str": format_rate(total_bps),
-                            "alert": False,
-                        }
-                    )
+                    open_files_summary = get_process_open_files_summary(proc) if include_open_files else "-"
+
+                    entry = {
+                        "name": name,
+                        "pid": pid,
+                        "status": status,
+                        "username": username,
+                        "cpu": cpu_val,
+                        "cpu_str": f"{cpu_val:.1f}%",
+                        "mem": mem_bytes,
+                        "mem_str": format_size(mem_bytes),
+                        "read_bps": read_bps,
+                        "read_str": format_rate(read_bps),
+                        "write_bps": write_bps,
+                        "write_str": format_rate(write_bps),
+                        "total_bps": total_bps,
+                        "total_str": format_rate(total_bps),
+                        "cum_write": cum_write,
+                        "cum_write_str": format_size(cum_write),
+                        "open_files": open_files_summary,
+                        "alert": False,
+                    }
+                    proc_metrics_by_pid[pid] = entry
+
+                    if pid not in service_pids:
+                        active_proc_rows.append(entry)
+
                 except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
                     self.proc_cache.pop(pid, None)
                     self.prev_io_map.pop(pid, None)
+                    self.last_active_map.pop(pid, None)
                     continue
 
+            active_service_rows = []
+            for svc in services:
+                spid = svc["pid"]
+                metrics = proc_metrics_by_pid.get(spid)
+                if not metrics:
+                    continue
+
+                active_service_rows.append(
+                    {
+                        "svc_name": svc["svc_name"],
+                        "display_name": svc["display_name"],
+                        "svc_status": svc["svc_status"],
+                        "start_type": svc["start_type"],
+                        "pid": spid,
+                        "pid_str": str(spid),
+                        "proc_name": metrics["name"],
+                        "cpu": metrics["cpu"],
+                        "cpu_str": metrics["cpu_str"],
+                        "mem": metrics["mem"],
+                        "mem_str": metrics["mem_str"],
+                        "read_bps": metrics["read_bps"],
+                        "read_str": metrics["read_str"],
+                        "write_bps": metrics["write_bps"],
+                        "write_str": metrics["write_str"],
+                        "total_bps": metrics["total_bps"],
+                        "total_str": metrics["total_str"],
+                        "cum_write": metrics["cum_write"],
+                        "cum_write_str": metrics["cum_write_str"],
+                        "open_files": metrics["open_files"],
+                        "alert": False,
+                    }
+                )
+
             if not self.stop_event.is_set():
-                wx.CallAfter(self._apply_poll_results, raw_rows, total_read_bps, total_write_bps)
+                wx.CallAfter(
+                    self._apply_poll_results,
+                    active_proc_rows,
+                    active_service_rows,
+                    interval_sec,
+                )
 
             elapsed = time.monotonic() - loop_start
-            sleep_time = max(0.1, 1.0 - elapsed)
-            self.stop_event.wait(sleep_time)
+            sleep_time = max(0.05, float(interval_sec) - elapsed)
+            self.wake_event.clear()
+            self.wake_event.wait(sleep_time)
 
-    def _apply_poll_results(self, rows: list[dict], total_read_bps: float, total_write_bps: float):
-        """在主執行緒快速套用虛擬列表與狀態列（耗時 < 2ms）"""
+    def _apply_poll_results(
+        self,
+        proc_rows: list[dict],
+        svc_rows: list[dict],
+        interval_sec: int,
+    ):
         if self.is_exiting:
             return
 
         threshold_bps = self._get_threshold_bytes_per_sec()
-        selected_drive = self.drive_choice.GetStringSelection()
-        any_alert = (total_read_bps > threshold_bps) or (total_write_bps > threshold_bps)
+        alert_count = 0
 
-        for r in rows:
-            if (r["read_bps"] > threshold_bps) or (r["write_bps"] > threshold_bps):
+        for r in proc_rows:
+            if r["write_bps"] > threshold_bps:
                 r["alert"] = True
-                any_alert = True
+                alert_count += 1
+
+        for r in svc_rows:
+            if r["write_bps"] > threshold_bps:
+                r["alert"] = True
+                alert_count += 1
+
+        any_alert = alert_count > 0
 
         with self.lock:
-            sort_col = self.sort_col
-            sort_desc = self.sort_desc
+            p_col, p_desc = self.proc_sort_col, self.proc_sort_desc
+            s_col, s_desc = self.svc_sort_col, self.svc_sort_desc
 
-        rows.sort(key=self._get_sort_key(sort_col), reverse=sort_desc)
-        self.list_ctrl.set_rows(rows)
+        proc_rows.sort(key=self._get_proc_sort_key(p_col), reverse=p_desc)
+        svc_rows.sort(key=self._get_svc_sort_key(s_col), reverse=s_desc)
+
+        self.proc_list.set_rows(proc_rows)
+        self.svc_list.set_rows(svc_rows)
+
+        hold_sec_int = int(ACTIVE_HOLD_SECONDS)
+        self.proc_header_label.SetLabel(
+            f"【一般程序 (Processes - 最近 {hold_sec_int} 秒內活動)】共 {len(proc_rows)} 個"
+        )
+        self.svc_header_label.SetLabel(
+            f"【系統服務 (Windows Services - 最近 {hold_sec_int} 秒內活動)】共 {len(svc_rows)} 個"
+        )
 
         limit_str = "未啟用" if threshold_bps == float("inf") else format_rate(threshold_bps)
-        self.summary_label.SetLabel(
-            f"磁碟：{selected_drive} | 讀取：{format_rate(total_read_bps)} | "
-            f"寫入：{format_rate(total_write_bps)} | 警報上限：{limit_str}"
+        self.status_info_label.SetLabel(
+            f"週期：{interval_sec} 秒 | 寫入警報上限：{limit_str} | 寫入超標項目：{alert_count} 個"
         )
 
         if any_alert:
             if self.last_badge_alert is not True:
+                self.SetIcon(self.frame_icon_alert)
                 self.status_badge.SetLabel(" 狀態：超過警報上限 ")
                 self.status_badge.SetBackgroundColour(wx.Colour(220, 38, 38))
                 self.status_badge.GetParent().Layout()
                 self.last_badge_alert = True
             self.tray_icon.update_state(
                 is_alert=True,
-                tooltip=f"SSD 警報！讀 {format_rate(total_read_bps)} / 寫 {format_rate(total_write_bps)}（已超標）",
+                tooltip=f"寫入警報！共 {alert_count} 個項目超過 {limit_str}",
             )
         else:
             if self.last_badge_alert is not False:
+                self.SetIcon(self.frame_icon_normal)
                 self.status_badge.SetLabel(" 狀態：正常 ")
                 self.status_badge.SetBackgroundColour(wx.Colour(22, 163, 74))
                 self.status_badge.GetParent().Layout()
                 self.last_badge_alert = False
             self.tray_icon.update_state(
                 is_alert=False,
-                tooltip=f"SSD 監測正常 | 讀 {format_rate(total_read_bps)} / 寫 {format_rate(total_write_bps)}",
+                tooltip=f"程序寫入監測正常 | 寫入上限：{limit_str}",
             )
 
     def on_minimize(self, event):
@@ -538,6 +840,7 @@ class SSDTaskManagerFrame(wx.Frame):
     def force_close(self):
         self.is_exiting = True
         self.stop_event.set()
+        self.wake_event.set()
         if hasattr(self, "tray_icon") and self.tray_icon:
             self.tray_icon.RemoveIcon()
             self.tray_icon.Destroy()
@@ -545,13 +848,13 @@ class SSDTaskManagerFrame(wx.Frame):
         self.Destroy()
 
 
-class SSDMonitorApp(wx.App):
+class ProcessWriteMonitorApp(wx.App):
     def OnInit(self):
-        frame = SSDTaskManagerFrame()
+        frame = ProcessWriteMonitorFrame()
         frame.Show()
         return True
 
 
 if __name__ == "__main__":
-    app = SSDMonitorApp(False)
+    app = ProcessWriteMonitorApp(False)
     app.MainLoop()
