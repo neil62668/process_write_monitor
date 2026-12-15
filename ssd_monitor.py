@@ -9,9 +9,9 @@ import psutil
 import wx
 import wx.adv
 
-__version__ = "1.0.0"
+__version__ = "1.2.0"
 APP_TITLE = "程序大量寫入監測工具"
-ACTIVE_HOLD_SECONDS = 5.0  # 保留最近 5 秒內有讀寫活動的程序與服務
+ACTIVE_HOLD_SECONDS = 30.0  # 保留最近 30 秒內有讀寫活動的程序與服務
 
 
 def is_admin() -> bool:
@@ -176,6 +176,10 @@ class VirtualDataListCtrl(wx.ListCtrl):
             self.InsertColumn(idx, col_name, format=fmt, width=width)
             self.col_keys.append(key)
         self.Thaw()
+        if self.rows:
+            self.RefreshItems(0, len(self.rows) - 1)
+        else:
+            self.Refresh()
 
     def set_rows(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
@@ -188,12 +192,34 @@ class VirtualDataListCtrl(wx.ListCtrl):
     def OnGetItemText(self, item: int, column: int) -> str:
         if item < 0 or item >= len(self.rows) or column >= len(self.col_keys):
             return ""
-        val = self.rows[item].get(self.col_keys[column], "")
+        key = self.col_keys[column]
+        if key == "_spacer":
+            return ""
+        val = self.rows[item].get(key, "")
         return str(val)
 
     def OnGetItemAttr(self, item: int) -> wx.ItemAttr | None:
         if 0 <= item < len(self.rows) and self.rows[item].get("alert"):
             return self.alert_attr
+        return None
+
+
+class ProcessListCtrl(VirtualDataListCtrl):
+    """一般程序虛擬清單：支援欄位點擊排序、選取連動與超標列高亮"""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        columns: Sequence[tuple[str, int, wx.ListColumnFormat, str]],
+    ) -> None:
+        super().__init__(parent, columns)
+
+    def get_selected_pid(self) -> int | None:
+        idx = self.GetFirstSelected()
+        if 0 <= idx < len(self.rows):
+            pid_val = self.rows[idx].get("pid")
+            if isinstance(pid_val, int):
+                return pid_val
         return None
 
 
@@ -247,53 +273,67 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
 
 
 class ProcessWriteMonitorFrame(wx.Frame):
-    """上下分割視窗：直接監測各程序與服務的磁碟寫入速率與累積寫入"""
+    """上下分割視窗：直接監測各一般程序與系統服務的磁碟寫入速率與累積寫入"""
 
     tray_icon: SSDTrayIcon | None = None
 
     BASE_PROC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
-        ("程序名稱 (Name)", 190, wx.LIST_FORMAT_LEFT, "name"),
-        ("PID", 65, wx.LIST_FORMAT_RIGHT, "pid"),
-        ("狀態 (Status)", 85, wx.LIST_FORMAT_LEFT, "status"),
-        ("使用者名稱", 135, wx.LIST_FORMAT_LEFT, "username"),
-        ("CPU", 65, wx.LIST_FORMAT_RIGHT, "cpu_str"),
-        ("記憶體", 100, wx.LIST_FORMAT_RIGHT, "mem_str"),
-        ("磁碟讀取", 105, wx.LIST_FORMAT_RIGHT, "read_str"),
-        ("磁碟寫入", 105, wx.LIST_FORMAT_RIGHT, "write_str"),
-        ("磁碟總計", 105, wx.LIST_FORMAT_RIGHT, "total_str"),
-        ("累積寫入", 115, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
-    ]
-    OPEN_FILE_PROC_COL: tuple[str, int, wx.ListColumnFormat, str] = (
-        "開啟檔案路徑",
-        320,
-        wx.LIST_FORMAT_LEFT,
-        "open_files",
-    )
-
-    BASE_SVC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
-        ("服務名稱 (Service)", 155, wx.LIST_FORMAT_LEFT, "svc_name"),
-        ("顯示名稱 (Display Name)", 200, wx.LIST_FORMAT_LEFT, "display_name"),
-        ("服務狀態", 85, wx.LIST_FORMAT_LEFT, "svc_status"),
-        ("啟動類型", 85, wx.LIST_FORMAT_LEFT, "start_type"),
-        ("PID", 65, wx.LIST_FORMAT_RIGHT, "pid_str"),
-        ("宿主程序", 120, wx.LIST_FORMAT_LEFT, "proc_name"),
+        ("程序名稱 (Name)", 320, wx.LIST_FORMAT_LEFT, "name"),
+        ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid"),
+        ("PPID", 60, wx.LIST_FORMAT_RIGHT, "ppid"),
+        ("狀態", 80, wx.LIST_FORMAT_LEFT, "status"),
+        ("使用者名稱", 200, wx.LIST_FORMAT_LEFT, "username"),
         ("CPU", 60, wx.LIST_FORMAT_RIGHT, "cpu_str"),
         ("記憶體", 90, wx.LIST_FORMAT_RIGHT, "mem_str"),
-        ("磁碟讀取", 95, wx.LIST_FORMAT_RIGHT, "read_str"),
-        ("磁碟寫入", 95, wx.LIST_FORMAT_RIGHT, "write_str"),
-        ("磁碟總計", 95, wx.LIST_FORMAT_RIGHT, "total_str"),
-        ("累積寫入", 110, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
+        ("磁碟讀取", 90, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 90, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("累積寫入", 90, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
-    OPEN_FILE_SVC_COL: tuple[str, int, wx.ListColumnFormat, str] = (
-        "開啟檔案路徑",
-        300,
-        wx.LIST_FORMAT_LEFT,
-        "open_files",
-    )
+
+    BASE_SVC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
+        ("服務名稱 (Service)", 180, wx.LIST_FORMAT_LEFT, "svc_name"),
+        ("顯示名稱 (Display Name)", 260, wx.LIST_FORMAT_LEFT, "display_name"),
+        ("服務狀態", 80, wx.LIST_FORMAT_LEFT, "svc_status"),
+        ("啟動類型", 80, wx.LIST_FORMAT_LEFT, "start_type"),
+        ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid_str"),
+        ("宿主程序", 160, wx.LIST_FORMAT_LEFT, "proc_name"),
+        ("CPU", 60, wx.LIST_FORMAT_RIGHT, "cpu_str"),
+        ("記憶體", 90, wx.LIST_FORMAT_RIGHT, "mem_str"),
+        ("磁碟讀取", 90, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 90, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("累積寫入", 90, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
+    ]
+
+    PROC_KEY_SORT_INFO: dict[str, tuple[Any, bool]] = {
+        "name": (lambda r: str(r["name"]).lower(), False),
+        "pid": (lambda r: r["pid"], True),
+        "ppid": (lambda r: r["ppid"], True),
+        "status": (lambda r: str(r["status"]), False),
+        "username": (lambda r: str(r["username"]).lower(), False),
+        "cpu_str": (lambda r: r["cpu"], True),
+        "mem_str": (lambda r: r["mem"], True),
+        "read_str": (lambda r: r["read_bps"], True),
+        "write_str": (lambda r: r["write_bps"], True),
+        "cum_write_str": (lambda r: r["cum_write"], True),
+    }
+
+    SVC_KEY_SORT_INFO: dict[str, tuple[Any, bool]] = {
+        "svc_name": (lambda r: str(r["svc_name"]).lower(), False),
+        "display_name": (lambda r: str(r["display_name"]).lower(), False),
+        "svc_status": (lambda r: str(r["svc_status"]).lower(), False),
+        "start_type": (lambda r: str(r["start_type"]).lower(), False),
+        "pid_str": (lambda r: r["pid"], True),
+        "proc_name": (lambda r: str(r["proc_name"]).lower(), False),
+        "cpu_str": (lambda r: r["cpu"], True),
+        "mem_str": (lambda r: r["mem"], True),
+        "read_str": (lambda r: r["read_bps"], True),
+        "write_str": (lambda r: r["write_bps"], True),
+        "cum_write_str": (lambda r: r["cum_write"], True),
+    }
 
     def __init__(self) -> None:
         style = wx.DEFAULT_FRAME_STYLE | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX | wx.RESIZE_BORDER
-        super().__init__(None, title=f"{APP_TITLE} v{__version__}", size=(1360, 780), style=style)
+        super().__init__(None, title=f"{APP_TITLE} v{__version__}", size=(1420, 780), style=style)
 
         self.admin_mode: bool = is_admin()
         self.frame_icon_normal = create_status_icon(is_alert=False)
@@ -304,14 +344,21 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.cum_write_map: dict[int, float] = {}
         self.last_active_map: dict[int, float] = {}
         self.proc_cache: dict[int, psutil.Process] = {}
+        self.latest_proc_rows: list[dict[str, Any]] = []
+        self.latest_svc_rows: list[dict[str, Any]] = []
+        self.selected_source: str | None = None
+        self.selected_pid: int | None = None
+        self.selected_svc_name: str | None = None
 
-        self.proc_sort_col: int = 7  # 預設依「磁碟寫入」由高到低排序
+        self.show_cpu: bool = False
+        self.show_mem: bool = False
+
+        self.proc_sort_key: str = "cum_write_str"  # 預設依「累積寫入」由高到低排序
         self.proc_sort_desc: bool = True
-        self.svc_sort_col: int = 9  # 預設依「磁碟寫入」由高到低排序
+        self.svc_sort_key: str = "cum_write_str"  # 預設依「累積寫入」由高到低排序
         self.svc_sort_desc: bool = True
 
         self.poll_interval_ms: int = 1000
-        self.show_open_files: bool = False
         self.is_exiting: bool = False
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
@@ -326,22 +373,34 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.Bind(wx.EVT_ICONIZE, self.on_minimize)
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.proc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_proc_col_click)
+        self.proc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_proc_selected)
         self.svc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_svc_col_click)
+        self.svc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_svc_selected)
 
         self.worker_thread = threading.Thread(target=self._background_poll_loop, daemon=True)
         self.worker_thread.start()
 
-    def _get_current_proc_columns(self, include_open_files: bool) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
-        cols = list(self.BASE_PROC_COLUMNS)
-        if include_open_files:
-            cols.append(self.OPEN_FILE_PROC_COL)
-        return cols
+    def _filter_columns(
+        self,
+        base_cols: list[tuple[str, int, wx.ListColumnFormat, str]],
+        show_cpu: bool,
+        show_mem: bool,
+    ) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
+        filtered: list[tuple[str, int, wx.ListColumnFormat, str]] = []
+        for col in base_cols:
+            key = col[3]
+            if key == "cpu_str" and not show_cpu:
+                continue
+            if key == "mem_str" and not show_mem:
+                continue
+            filtered.append(col)
+        return filtered
 
-    def _get_current_svc_columns(self, include_open_files: bool) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
-        cols = list(self.BASE_SVC_COLUMNS)
-        if include_open_files:
-            cols.append(self.OPEN_FILE_SVC_COL)
-        return cols
+    def _get_current_proc_columns(self) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
+        return self._filter_columns(self.BASE_PROC_COLUMNS, self.show_cpu, self.show_mem)
+
+    def _get_current_svc_columns(self) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
+        return self._filter_columns(self.BASE_SVC_COLUMNS, self.show_cpu, self.show_mem)
 
     def _build_ui(self) -> None:
         panel = wx.Panel(self)
@@ -371,10 +430,16 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.interval_spin.Bind(wx.EVT_TEXT, self.on_interval_changed)
         row1.Add(self.interval_spin, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        self.open_files_chk = wx.CheckBox(panel, label="顯示程序正在開啟的檔案")
-        self.open_files_chk.SetValue(False)
-        self.open_files_chk.Bind(wx.EVT_CHECKBOX, self.on_toggle_open_files)
-        row1.Add(self.open_files_chk, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+        row1.Add(wx.StaticText(panel, label="顯示欄位："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.cpu_cb = wx.CheckBox(panel, label="CPU")
+        self.cpu_cb.SetValue(self.show_cpu)
+        self.cpu_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
+        row1.Add(self.cpu_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+
+        self.mem_cb = wx.CheckBox(panel, label="記憶體")
+        self.mem_cb.SetValue(self.show_mem)
+        self.mem_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
+        row1.Add(self.mem_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
         self.reset_cum_btn = wx.Button(panel, label="重設累積寫入")
         self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
@@ -402,7 +467,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         main_sizer.Add(status_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
         self.splitter = wx.SplitterWindow(panel, style=wx.SP_LIVE_UPDATE | wx.SP_3DSASH)
-        self.splitter.SetMinimumPaneSize(140)
+        self.splitter.SetMinimumPaneSize(130)
 
         top_pane = wx.Panel(self.splitter)
         top_pane_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -412,7 +477,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         )
         self.proc_header_label.SetFont(font)
         top_pane_sizer.Add(self.proc_header_label, 0, wx.BOTTOM, 4)
-        self.proc_list = VirtualDataListCtrl(top_pane, self._get_current_proc_columns(False))
+        self.proc_list = ProcessListCtrl(top_pane, self._get_current_proc_columns())
         top_pane_sizer.Add(self.proc_list, 1, wx.EXPAND)
         top_pane.SetSizer(top_pane_sizer)
 
@@ -424,35 +489,76 @@ class ProcessWriteMonitorFrame(wx.Frame):
         )
         self.svc_header_label.SetFont(font)
         bottom_pane_sizer.Add(self.svc_header_label, 0, wx.TOP | wx.BOTTOM, 4)
-        self.svc_list = VirtualDataListCtrl(bottom_pane, self._get_current_svc_columns(False))
+        self.svc_list = VirtualDataListCtrl(bottom_pane, self._get_current_svc_columns())
         bottom_pane_sizer.Add(self.svc_list, 1, wx.EXPAND)
         bottom_pane.SetSizer(bottom_pane_sizer)
 
-        self.splitter.SplitHorizontally(top_pane, bottom_pane, sashPosition=310)
+        self.splitter.SplitHorizontally(top_pane, bottom_pane, sashPosition=265)
         main_sizer.Add(self.splitter, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+
+        detail_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "選取項目詳細資訊")
+        detail_parent = detail_box.GetStaticBox()
+        self.detail_text = wx.TextCtrl(
+            detail_parent,
+            value="點選上方「一般程序」或下方「系統服務」任一列，即可查看詳細資訊。",
+            size=(-1, 126),
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP,
+        )
+        mono_font = wx.Font(
+            9,
+            wx.FONTFAMILY_TELETYPE,
+            wx.FONTSTYLE_NORMAL,
+            wx.FONTWEIGHT_NORMAL,
+        )
+        if mono_font.IsOk():
+            self.detail_text.SetFont(mono_font)
+        detail_box.Add(self.detail_text, 1, wx.ALL | wx.EXPAND, 6)
+        main_sizer.Add(detail_box, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+
         panel.SetSizer(main_sizer)
+
+    def on_column_toggle(self, event: wx.Event) -> None:
+        show_cpu = bool(self.cpu_cb.GetValue())
+        show_mem = bool(self.mem_cb.GetValue())
+        with self.lock:
+            self.show_cpu = show_cpu
+            self.show_mem = show_mem
+            if not show_cpu and self.proc_sort_key == "cpu_str":
+                self.proc_sort_key = "cum_write_str"
+                self.proc_sort_desc = True
+            if not show_mem and self.proc_sort_key == "mem_str":
+                self.proc_sort_key = "cum_write_str"
+                self.proc_sort_desc = True
+            if not show_cpu and self.svc_sort_key == "cpu_str":
+                self.svc_sort_key = "cum_write_str"
+                self.svc_sort_desc = True
+            if not show_mem and self.svc_sort_key == "mem_str":
+                self.svc_sort_key = "cum_write_str"
+                self.svc_sort_desc = True
+
+            proc_cols = self._get_current_proc_columns()
+            svc_cols = self._get_current_svc_columns()
+            proc_rows = [dict(r) for r in self.latest_proc_rows]
+            svc_rows = list(self.svc_list.rows)
+            p_key, p_desc = self.proc_sort_key, self.proc_sort_desc
+            s_key, s_desc = self.svc_sort_key, self.svc_sort_desc
+
+        self.proc_list.set_columns(proc_cols)
+        if proc_rows:
+            sorted_proc = self._sort_process_rows(proc_rows, p_key, p_desc)
+            self.proc_list.set_rows(sorted_proc)
+
+        self.svc_list.set_columns(svc_cols)
+        if svc_rows:
+            svc_rows.sort(key=self._get_svc_sort_key(s_key), reverse=s_desc)
+            self.svc_list.set_rows(svc_rows)
+
+        self.wake_event.set()
 
     def on_reset_cum_write(self, event: wx.Event) -> None:
         with self.lock:
             for pid in list(self.cum_write_map.keys()):
                 self.cum_write_map[pid] = 0.0
-        self.wake_event.set()
-
-    def on_toggle_open_files(self, event: wx.Event) -> None:
-        enabled = bool(self.open_files_chk.GetValue())
-        with self.lock:
-            self.show_open_files = enabled
-            max_proc_col = len(self._get_current_proc_columns(enabled)) - 1
-            max_svc_col = len(self._get_current_svc_columns(enabled)) - 1
-            if self.proc_sort_col > max_proc_col:
-                self.proc_sort_col = 7
-            if self.svc_sort_col > max_svc_col:
-                self.svc_sort_col = 9
-
-        self.proc_list.set_columns(self._get_current_proc_columns(enabled))
-        self.svc_list.set_columns(self._get_current_svc_columns(enabled))
-        self.proc_list.set_rows([])
-        self.svc_list.set_rows([])
         self.wake_event.set()
 
     def _update_title_and_admin_ui(self) -> None:
@@ -524,76 +630,71 @@ class ProcessWriteMonitorFrame(wx.Frame):
     def on_proc_col_click(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
         with self.lock:
-            max_col = len(self._get_current_proc_columns(self.show_open_files)) - 1
-            if col < 0 or col > max_col:
+            cols = self._get_current_proc_columns()
+            if col < 0 or col >= len(cols):
                 return
-            if col == self.proc_sort_col:
+            col_key = cols[col][3]
+            if col_key == "_spacer" or col_key not in self.PROC_KEY_SORT_INFO:
+                return
+            if col_key == self.proc_sort_key:
                 self.proc_sort_desc = not self.proc_sort_desc
             else:
-                self.proc_sort_col = col
-                self.proc_sort_desc = col in (1, 4, 5, 6, 7, 8, 9)
+                self.proc_sort_key = col_key
+                self.proc_sort_desc = self.PROC_KEY_SORT_INFO[col_key][1]
             rows = list(self.proc_list.rows)
-            sort_col = self.proc_sort_col
+            sort_key = self.proc_sort_key
             sort_desc = self.proc_sort_desc
 
         if rows:
-            rows.sort(key=self._get_proc_sort_key(sort_col), reverse=sort_desc)
+            rows.sort(key=self._get_proc_sort_key(sort_key), reverse=sort_desc)
             self.proc_list.set_rows(rows)
 
     def on_svc_col_click(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
         with self.lock:
-            max_col = len(self._get_current_svc_columns(self.show_open_files)) - 1
-            if col < 0 or col > max_col:
+            cols = self._get_current_svc_columns()
+            if col < 0 or col >= len(cols):
                 return
-            if col == self.svc_sort_col:
+            col_key = cols[col][3]
+            if col_key == "_spacer" or col_key not in self.SVC_KEY_SORT_INFO:
+                return
+            if col_key == self.svc_sort_key:
                 self.svc_sort_desc = not self.svc_sort_desc
             else:
-                self.svc_sort_col = col
-                self.svc_sort_desc = col in (4, 6, 7, 8, 9, 10, 11)
+                self.svc_sort_key = col_key
+                self.svc_sort_desc = self.SVC_KEY_SORT_INFO[col_key][1]
             rows = list(self.svc_list.rows)
-            sort_col = self.svc_sort_col
+            sort_key = self.svc_sort_key
             sort_desc = self.svc_sort_desc
 
         if rows:
-            rows.sort(key=self._get_svc_sort_key(sort_col), reverse=sort_desc)
+            rows.sort(key=self._get_svc_sort_key(sort_key), reverse=s_desc)
             self.svc_list.set_rows(rows)
 
-    @staticmethod
-    def _get_proc_sort_key(col_idx: int):
-        keys = [
-            lambda r: str(r["name"]).lower(),
-            lambda r: r["pid"],
-            lambda r: str(r["status"]),
-            lambda r: str(r["username"]).lower(),
-            lambda r: r["cpu"],
-            lambda r: r["mem"],
-            lambda r: r["read_bps"],
-            lambda r: r["write_bps"],
-            lambda r: r["total_bps"],
-            lambda r: r["cum_write"],
-            lambda r: str(r["open_files"]).lower(),
-        ]
-        return keys[min(col_idx, len(keys) - 1)]
+    @classmethod
+    def _get_proc_sort_key(cls, col_key: str):
+        info = cls.PROC_KEY_SORT_INFO.get(col_key)
+        if info is not None:
+            return info[0]
+        return cls.PROC_KEY_SORT_INFO["cum_write_str"][0]
 
-    @staticmethod
-    def _get_svc_sort_key(col_idx: int):
-        keys = [
-            lambda r: str(r["svc_name"]).lower(),
-            lambda r: str(r["display_name"]).lower(),
-            lambda r: str(r["svc_status"]).lower(),
-            lambda r: str(r["start_type"]).lower(),
-            lambda r: r["pid"],
-            lambda r: str(r["proc_name"]).lower(),
-            lambda r: r["cpu"],
-            lambda r: r["mem"],
-            lambda r: r["read_bps"],
-            lambda r: r["write_bps"],
-            lambda r: r["total_bps"],
-            lambda r: r["cum_write"],
-            lambda r: str(r["open_files"]).lower(),
-        ]
-        return keys[min(col_idx, len(keys) - 1)]
+    @classmethod
+    def _sort_process_rows(
+        cls,
+        proc_rows: list[dict[str, Any]],
+        sort_key: str,
+        sort_desc: bool,
+    ) -> list[dict[str, Any]]:
+        """依指定欄位對一般程序清單進行排序"""
+        sort_fn = cls._get_proc_sort_key(sort_key)
+        return sorted(proc_rows, key=sort_fn, reverse=sort_desc)
+
+    @classmethod
+    def _get_svc_sort_key(cls, col_key: str):
+        info = cls.SVC_KEY_SORT_INFO.get(col_key)
+        if info is not None:
+            return info[0]
+        return cls.SVC_KEY_SORT_INFO["cum_write_str"][0]
 
     def _collect_windows_services(self) -> list[dict[str, Any]]:
         """取得所有運行中（有 PID）的 Windows 服務清單"""
@@ -629,7 +730,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
             now = loop_start
 
             with self.lock:
-                include_open_files = self.show_open_files
                 interval_ms = self.poll_interval_ms
 
             services = self._collect_windows_services()
@@ -679,8 +779,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                             cum_write = self.cum_write_map.get(pid, 0.0) + write_delta
                             self.cum_write_map[pid] = cum_write
 
-                        total_bps = read_bps + write_bps
-
                         if read_bps > 0.0 or write_bps > 0.0:
                             self.last_active_map[pid] = now
 
@@ -690,6 +788,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
                             continue
 
                         name = proc.name() or f"PID {pid}"
+                        try:
+                            ppid = int(proc.ppid())
+                        except Exception:
+                            ppid = 0
                         status = str(proc.status() or "running")
                         try:
                             username = proc.username() or ("SYSTEM" if self.admin_mode else "受限/系統")
@@ -699,11 +801,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         cpu_val = float(proc.cpu_percent(interval=None)) / num_cpus
                         mem_bytes = float(proc.memory_info().rss)
 
-                    open_files_summary = get_process_open_files_summary(proc) if include_open_files else "-"
+                    open_files_summary = get_process_open_files_summary(proc)
 
                     entry: dict[str, Any] = {
                         "name": name,
                         "pid": pid,
+                        "ppid": ppid,
                         "status": status,
                         "username": username,
                         "cpu": cpu_val,
@@ -714,8 +817,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "read_str": format_rate(read_bps),
                         "write_bps": write_bps,
                         "write_str": format_rate(write_bps),
-                        "total_bps": total_bps,
-                        "total_str": format_rate(total_bps),
                         "cum_write": cum_write,
                         "cum_write_str": format_size(cum_write),
                         "open_files": open_files_summary,
@@ -756,8 +857,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "read_str": metrics["read_str"],
                         "write_bps": metrics["write_bps"],
                         "write_str": metrics["write_str"],
-                        "total_bps": metrics["total_bps"],
-                        "total_str": metrics["total_str"],
                         "cum_write": metrics["cum_write"],
                         "cum_write_str": metrics["cum_write_str"],
                         "open_files": metrics["open_files"],
@@ -803,14 +902,17 @@ class ProcessWriteMonitorFrame(wx.Frame):
         any_alert = alert_count > 0
 
         with self.lock:
-            p_col, p_desc = self.proc_sort_col, self.proc_sort_desc
-            s_col, s_desc = self.svc_sort_col, self.svc_sort_desc
+            p_key, p_desc = self.proc_sort_key, self.proc_sort_desc
+            s_key, s_desc = self.svc_sort_key, self.svc_sort_desc
+            self.latest_proc_rows = [dict(r) for r in proc_rows]
 
-        proc_rows.sort(key=self._get_proc_sort_key(p_col), reverse=p_desc)
-        svc_rows.sort(key=self._get_svc_sort_key(s_col), reverse=s_desc)
+        sorted_proc = self._sort_process_rows(proc_rows, p_key, p_desc)
+        svc_rows.sort(key=self._get_svc_sort_key(s_key), reverse=s_desc)
+        self.latest_svc_rows = [dict(r) for r in svc_rows]
 
-        self.proc_list.set_rows(proc_rows)
+        self.proc_list.set_rows(sorted_proc)
         self.svc_list.set_rows(svc_rows)
+        self._refresh_detail_panel()
 
         hold_sec_int = int(ACTIVE_HOLD_SECONDS)
         self.proc_header_label.SetLabel(
@@ -853,6 +955,121 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     is_alert=False,
                     tooltip=f"程序寫入監測正常 | 寫入上限：{limit_str}",
                 )
+
+    def _get_parent_process_label(self, ppid: int) -> str:
+        if ppid <= 0:
+            return "0 (無/系統)"
+        for r in self.latest_proc_rows:
+            if r.get("pid") == ppid:
+                return f"{r.get('name', '未知')} ({ppid})"
+        proc = self.proc_cache.get(ppid)
+        if proc is not None:
+            try:
+                pname = proc.name()
+                if pname:
+                    return f"{pname} ({ppid})"
+            except Exception:
+                pass
+        try:
+            pname = psutil.Process(ppid).name()
+            if pname:
+                return f"{pname} ({ppid})"
+        except Exception:
+            pass
+        return f"未知/已結束 ({ppid})"
+
+    def _get_exe_path_label(self, pid: int) -> str:
+        proc = self.proc_cache.get(pid)
+        if proc is not None:
+            try:
+                exe = proc.exe()
+                if exe:
+                    return exe
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                pass
+        try:
+            exe = psutil.Process(pid).exe()
+            if exe:
+                return exe
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+        return "無法取得（權限受限或已結束）"
+
+    def _refresh_detail_panel(self) -> None:
+        if self.selected_source == "proc" and self.selected_pid is not None:
+            row = next((r for r in self.latest_proc_rows if r.get("pid") == self.selected_pid), None)
+            if row is None:
+                self.detail_text.SetValue(
+                    f"[一般程序] PID {self.selected_pid} 目前已不在最近 {int(ACTIVE_HOLD_SECONDS)} 秒活躍清單中。"
+                )
+                return
+            pid = int(row["pid"])
+            ppid = int(row.get("ppid", 0))
+            parent_label = self._get_parent_process_label(ppid)
+            exe_path = self._get_exe_path_label(pid)
+            alert_text = "超標警報" if row.get("alert") else "正常"
+            text = (
+                f"類型：一般程序 (Process)    | 狀態：{row.get('status', '-')}    | 警報狀態：{alert_text}\n"
+                f"名稱：{row.get('name', '-')}    | PID：{pid}    | 父處理程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
+                f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
+                f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{row.get('cum_write_str', '-')}\n"
+                f"映像檔路徑：{exe_path}\n"
+                f"開啟檔案：{row.get('open_files', '-')}"
+            )
+            self.detail_text.SetValue(text)
+            return
+
+        if self.selected_source == "svc" and self.selected_svc_name:
+            row = next(
+                (r for r in self.latest_svc_rows if r.get("svc_name") == self.selected_svc_name),
+                None,
+            )
+            if row is None:
+                self.detail_text.SetValue(
+                    f"[系統服務] {self.selected_svc_name} 目前已不在最近 {int(ACTIVE_HOLD_SECONDS)} 秒活躍清單中。"
+                )
+                return
+            pid = int(row["pid"])
+            exe_path = self._get_exe_path_label(pid)
+            alert_text = "超標警報" if row.get("alert") else "正常"
+            text = (
+                f"類型：系統服務 (Service)    | 服務狀態：{row.get('svc_status', '-')}    | "
+                f"啟動類型：{row.get('start_type', '-')}    | 警報狀態：{alert_text}\n"
+                f"服務名稱：{row.get('svc_name', '-')}    | 顯示名稱：{row.get('display_name', '-')}    | "
+                f"PID：{pid}    | 宿主程序：{row.get('proc_name', '-')}\n"
+                f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
+                f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{row.get('cum_write_str', '-')}\n"
+                f"映像檔路徑：{exe_path}\n"
+                f"開啟檔案：{row.get('open_files', '-')}"
+            )
+            self.detail_text.SetValue(text)
+            return
+
+        self.detail_text.SetValue("點選上方「一般程序」或下方「系統服務」任一列，即可查看詳細資訊。")
+
+    def handle_proc_selected(self, pid: int | None) -> None:
+        if pid is not None:
+            self.selected_source = "proc"
+            self.selected_pid = pid
+            self.selected_svc_name = None
+            self._refresh_detail_panel()
+
+    def on_proc_selected(self, event: wx.ListEvent) -> None:
+        idx = event.GetIndex()
+        if 0 <= idx < len(self.proc_list.rows):
+            row = self.proc_list.rows[idx]
+            pid_val = row.get("pid")
+            if isinstance(pid_val, int):
+                self.handle_proc_selected(pid_val)
+
+    def on_svc_selected(self, event: wx.ListEvent) -> None:
+        idx = event.GetIndex()
+        if 0 <= idx < len(self.svc_list.rows):
+            row = self.svc_list.rows[idx]
+            self.selected_source = "svc"
+            self.selected_svc_name = str(row.get("svc_name", ""))
+            self.selected_pid = int(row.get("pid", 0))
+            self._refresh_detail_panel()
 
     def on_minimize(self, event: wx.IconizeEvent) -> None:
         if event.IsIconized() and not self.is_exiting:
