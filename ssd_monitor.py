@@ -3,10 +3,14 @@ import sys
 import time
 import ctypes
 import threading
+from collections.abc import Sequence
+from typing import Any
 import psutil
 import wx
 import wx.adv
 
+__version__ = "1.0.0"
+APP_TITLE = "程序大量寫入監測工具"
 ACTIVE_HOLD_SECONDS = 5.0  # 保留最近 5 秒內有讀寫活動的程序與服務
 
 
@@ -74,7 +78,7 @@ def get_process_open_files_summary(proc: psutil.Process, max_items: int = 2) -> 
         open_files = proc.open_files()
         if not open_files:
             return "-"
-        paths = []
+        paths: list[str] = []
         for f in open_files:
             p = getattr(f, "path", None)
             if p and p not in paths:
@@ -144,12 +148,16 @@ def create_status_icon(is_alert: bool) -> wx.Icon:
 class VirtualDataListCtrl(wx.ListCtrl):
     """通用高效能虛擬列表，支援動態增減欄位與超標列高亮"""
 
-    def __init__(self, parent, columns: list[tuple[str, int, int, str]]):
+    def __init__(
+        self,
+        parent: wx.Window,
+        columns: Sequence[tuple[str, int, wx.ListColumnFormat, str]],
+    ) -> None:
         super().__init__(
             parent,
             style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
         )
-        self.rows: list[dict] = []
+        self.rows: list[dict[str, Any]] = []
         self.col_keys: list[str] = []
         self.alert_attr = wx.ItemAttr()
         self.alert_attr.SetBackgroundColour(wx.Colour(254, 226, 226))
@@ -157,7 +165,10 @@ class VirtualDataListCtrl(wx.ListCtrl):
 
         self.set_columns(columns)
 
-    def set_columns(self, columns: list[tuple[str, int, int, str]]):
+    def set_columns(
+        self,
+        columns: Sequence[tuple[str, int, wx.ListColumnFormat, str]],
+    ) -> None:
         self.Freeze()
         self.DeleteAllColumns()
         self.col_keys = []
@@ -166,7 +177,7 @@ class VirtualDataListCtrl(wx.ListCtrl):
             self.col_keys.append(key)
         self.Thaw()
 
-    def set_rows(self, rows: list[dict]):
+    def set_rows(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.SetItemCount(len(rows))
         if rows:
@@ -180,7 +191,7 @@ class VirtualDataListCtrl(wx.ListCtrl):
         val = self.rows[item].get(self.col_keys[column], "")
         return str(val)
 
-    def OnGetItemAttr(self, item: int):
+    def OnGetItemAttr(self, item: int) -> wx.ItemAttr | None:
         if 0 <= item < len(self.rows) and self.rows[item].get("alert"):
             return self.alert_attr
         return None
@@ -193,26 +204,28 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
     ID_ADMIN = wx.NewIdRef()
     ID_EXIT = wx.NewIdRef()
 
-    def __init__(self, frame: "ProcessWriteMonitorFrame"):
+    def __init__(self, frame: "ProcessWriteMonitorFrame") -> None:
         super().__init__()
         self.frame = frame
         self.icon_normal = create_status_icon(is_alert=False)
         self.icon_alert = create_status_icon(is_alert=True)
-        self.current_alert = None
-        self.last_tooltip = ""
-        self.update_state(is_alert=False, tooltip="程序寫入監測工具 - 正常")
+        self.current_alert: bool = False
+        self.last_tooltip: str = ""
+        self._icon_initialized: bool = False
+        self.update_state(is_alert=False, tooltip=f"{APP_TITLE} v{__version__} - 正常")
 
         self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, self.on_restore)
         self.Bind(wx.EVT_MENU, self.on_restore, id=self.ID_RESTORE)
         self.Bind(wx.EVT_MENU, self.on_admin, id=self.ID_ADMIN)
         self.Bind(wx.EVT_MENU, self.on_exit, id=self.ID_EXIT)
 
-    def update_state(self, is_alert: bool, tooltip: str):
-        if self.current_alert != is_alert or self.last_tooltip != tooltip:
+    def update_state(self, is_alert: bool, tooltip: str) -> None:
+        if not self._icon_initialized or self.current_alert != is_alert or self.last_tooltip != tooltip:
             icon = self.icon_alert if is_alert else self.icon_normal
             self.SetIcon(icon, tooltip)
             self.current_alert = is_alert
             self.last_tooltip = tooltip
+            self._icon_initialized = True
 
     def CreatePopupMenu(self) -> wx.Menu:
         menu = wx.Menu()
@@ -223,20 +236,22 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         menu.Append(self.ID_EXIT, "結束工具")
         return menu
 
-    def on_restore(self, event):
+    def on_restore(self, event: wx.Event) -> None:
         self.frame.restore_from_tray()
 
-    def on_admin(self, event):
+    def on_admin(self, event: wx.Event) -> None:
         self.frame.prompt_and_relaunch_admin(force_prompt=False)
 
-    def on_exit(self, event):
+    def on_exit(self, event: wx.Event) -> None:
         self.frame.force_close()
 
 
 class ProcessWriteMonitorFrame(wx.Frame):
     """上下分割視窗：直接監測各程序與服務的磁碟寫入速率與累積寫入"""
 
-    BASE_PROC_COLUMNS = [
+    tray_icon: SSDTrayIcon | None = None
+
+    BASE_PROC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
         ("程序名稱 (Name)", 190, wx.LIST_FORMAT_LEFT, "name"),
         ("PID", 65, wx.LIST_FORMAT_RIGHT, "pid"),
         ("狀態 (Status)", 85, wx.LIST_FORMAT_LEFT, "status"),
@@ -248,9 +263,14 @@ class ProcessWriteMonitorFrame(wx.Frame):
         ("磁碟總計", 105, wx.LIST_FORMAT_RIGHT, "total_str"),
         ("累積寫入", 115, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
-    OPEN_FILE_PROC_COL = ("開啟檔案路徑", 320, wx.LIST_FORMAT_LEFT, "open_files")
+    OPEN_FILE_PROC_COL: tuple[str, int, wx.ListColumnFormat, str] = (
+        "開啟檔案路徑",
+        320,
+        wx.LIST_FORMAT_LEFT,
+        "open_files",
+    )
 
-    BASE_SVC_COLUMNS = [
+    BASE_SVC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
         ("服務名稱 (Service)", 155, wx.LIST_FORMAT_LEFT, "svc_name"),
         ("顯示名稱 (Display Name)", 200, wx.LIST_FORMAT_LEFT, "display_name"),
         ("服務狀態", 85, wx.LIST_FORMAT_LEFT, "svc_status"),
@@ -264,34 +284,40 @@ class ProcessWriteMonitorFrame(wx.Frame):
         ("磁碟總計", 95, wx.LIST_FORMAT_RIGHT, "total_str"),
         ("累積寫入", 110, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
-    OPEN_FILE_SVC_COL = ("開啟檔案路徑", 300, wx.LIST_FORMAT_LEFT, "open_files")
+    OPEN_FILE_SVC_COL: tuple[str, int, wx.ListColumnFormat, str] = (
+        "開啟檔案路徑",
+        300,
+        wx.LIST_FORMAT_LEFT,
+        "open_files",
+    )
 
-    def __init__(self):
+    def __init__(self) -> None:
         style = wx.DEFAULT_FRAME_STYLE | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX | wx.RESIZE_BORDER
-        super().__init__(None, title="程序大量寫入監測工具", size=(1360, 780), style=style)
+        super().__init__(None, title=f"{APP_TITLE} v{__version__}", size=(1360, 780), style=style)
 
-        self.admin_mode = is_admin()
+        self.admin_mode: bool = is_admin()
         self.frame_icon_normal = create_status_icon(is_alert=False)
         self.frame_icon_alert = create_status_icon(is_alert=True)
         self.SetIcon(self.frame_icon_normal)
 
-        self.prev_io_map: dict[int, tuple[float, int, int]] = {}
+        self.prev_io_map: dict[int, tuple[float, float, float]] = {}
         self.cum_write_map: dict[int, float] = {}
         self.last_active_map: dict[int, float] = {}
         self.proc_cache: dict[int, psutil.Process] = {}
 
-        self.proc_sort_col = 7  # 預設依「磁碟寫入」由高到低排序
-        self.proc_sort_desc = True
-        self.svc_sort_col = 9  # 預設依「磁碟寫入」由高到低排序
-        self.svc_sort_desc = True
+        self.proc_sort_col: int = 7  # 預設依「磁碟寫入」由高到低排序
+        self.proc_sort_desc: bool = True
+        self.svc_sort_col: int = 9  # 預設依「磁碟寫入」由高到低排序
+        self.svc_sort_desc: bool = True
 
-        self.poll_interval_sec = 2
-        self.show_open_files = False
-        self.is_exiting = False
+        self.poll_interval_ms: int = 1000
+        self.show_open_files: bool = False
+        self.is_exiting: bool = False
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.lock = threading.Lock()
-        self.last_badge_alert = None
+        self.last_badge_alert: bool | None = None
+        self.tray_icon = None
 
         self._build_ui()
         self.tray_icon = SSDTrayIcon(self)
@@ -305,19 +331,19 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.worker_thread = threading.Thread(target=self._background_poll_loop, daemon=True)
         self.worker_thread.start()
 
-    def _get_current_proc_columns(self, include_open_files: bool) -> list[tuple[str, int, int, str]]:
+    def _get_current_proc_columns(self, include_open_files: bool) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
         cols = list(self.BASE_PROC_COLUMNS)
         if include_open_files:
             cols.append(self.OPEN_FILE_PROC_COL)
         return cols
 
-    def _get_current_svc_columns(self, include_open_files: bool) -> list[tuple[str, int, int, str]]:
+    def _get_current_svc_columns(self, include_open_files: bool) -> list[tuple[str, int, wx.ListColumnFormat, str]]:
         cols = list(self.BASE_SVC_COLUMNS)
         if include_open_files:
             cols.append(self.OPEN_FILE_SVC_COL)
         return cols
 
-    def _build_ui(self):
+    def _build_ui(self) -> None:
         panel = wx.Panel(self)
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
@@ -325,21 +351,21 @@ class ProcessWriteMonitorFrame(wx.Frame):
         row1 = wx.BoxSizer(wx.HORIZONTAL)
 
         row1.Add(wx.StaticText(panel, label="寫入警報上限："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.threshold_input = wx.TextCtrl(panel, value="500", size=(75, -1))
+        self.threshold_input = wx.TextCtrl(panel, value="5", size=(75, -1))
         row1.Add(self.threshold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 
         self.unit_choice = wx.Choice(panel, choices=["KB/s", "MB/s"])
         self.unit_choice.SetSelection(1)
         row1.Add(self.unit_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        row1.Add(wx.StaticText(panel, label="週期 (秒)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        row1.Add(wx.StaticText(panel, label="週期 (ms)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self.interval_spin = wx.SpinCtrl(
             panel,
-            value="2",
-            min=1,
-            max=3600,
-            initial=2,
-            size=(70, -1),
+            value="1000",
+            min=50,
+            max=3600000,
+            initial=1000,
+            size=(85, -1),
         )
         self.interval_spin.Bind(wx.EVT_SPINCTRL, self.on_interval_changed)
         self.interval_spin.Bind(wx.EVT_TEXT, self.on_interval_changed)
@@ -406,13 +432,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
         main_sizer.Add(self.splitter, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
         panel.SetSizer(main_sizer)
 
-    def on_reset_cum_write(self, event):
+    def on_reset_cum_write(self, event: wx.Event) -> None:
         with self.lock:
             for pid in list(self.cum_write_map.keys()):
                 self.cum_write_map[pid] = 0.0
         self.wake_event.set()
 
-    def on_toggle_open_files(self, event):
+    def on_toggle_open_files(self, event: wx.Event) -> None:
         enabled = bool(self.open_files_chk.GetValue())
         with self.lock:
             self.show_open_files = enabled
@@ -429,9 +455,9 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.svc_list.set_rows([])
         self.wake_event.set()
 
-    def _update_title_and_admin_ui(self):
+    def _update_title_and_admin_ui(self) -> None:
         role_text = "系統管理員" if self.admin_mode else "一般權限"
-        self.SetTitle(f"程序大量寫入監測工具 [{role_text}]")
+        self.SetTitle(f"{APP_TITLE} v{__version__} [{role_text}]")
         if self.admin_mode:
             self.admin_btn.SetLabel("目前已是管理員權限")
             self.admin_btn.Enable(False)
@@ -439,7 +465,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.admin_btn.SetLabel("使用管理員權限重啟工具")
             self.admin_btn.Enable(True)
 
-    def prompt_and_relaunch_admin(self, force_prompt: bool = False):
+    def prompt_and_relaunch_admin(self, force_prompt: bool = False) -> None:
         if self.admin_mode:
             wx.MessageBox("目前已經以系統管理員權限執行。", "權限狀態", wx.OK | wx.ICON_INFORMATION, self)
             return
@@ -467,15 +493,15 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self,
             )
 
-    def on_admin_btn_click(self, event):
+    def on_admin_btn_click(self, event: wx.Event) -> None:
         self.prompt_and_relaunch_admin(force_prompt=False)
 
-    def on_interval_changed(self, event):
+    def on_interval_changed(self, event: wx.Event) -> None:
         try:
             val = int(self.interval_spin.GetValue())
-            val = max(1, min(3600, val))
+            val = max(50, min(3600000, val))
             with self.lock:
-                self.poll_interval_sec = val
+                self.poll_interval_ms = val
             self.wake_event.set()
         except Exception:
             pass
@@ -495,7 +521,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         }.get(unit, 1024.0**2)
         return val * multiplier
 
-    def on_proc_col_click(self, event):
+    def on_proc_col_click(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
         with self.lock:
             max_col = len(self._get_current_proc_columns(self.show_open_files)) - 1
@@ -514,7 +540,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             rows.sort(key=self._get_proc_sort_key(sort_col), reverse=sort_desc)
             self.proc_list.set_rows(rows)
 
-    def on_svc_col_click(self, event):
+    def on_svc_col_click(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
         with self.lock:
             max_col = len(self._get_current_svc_columns(self.show_open_files)) - 1
@@ -536,55 +562,55 @@ class ProcessWriteMonitorFrame(wx.Frame):
     @staticmethod
     def _get_proc_sort_key(col_idx: int):
         keys = [
-            lambda r: r["name"].lower(),
+            lambda r: str(r["name"]).lower(),
             lambda r: r["pid"],
-            lambda r: r["status"],
-            lambda r: r["username"].lower(),
+            lambda r: str(r["status"]),
+            lambda r: str(r["username"]).lower(),
             lambda r: r["cpu"],
             lambda r: r["mem"],
             lambda r: r["read_bps"],
             lambda r: r["write_bps"],
             lambda r: r["total_bps"],
             lambda r: r["cum_write"],
-            lambda r: r["open_files"].lower(),
+            lambda r: str(r["open_files"]).lower(),
         ]
         return keys[min(col_idx, len(keys) - 1)]
 
     @staticmethod
     def _get_svc_sort_key(col_idx: int):
         keys = [
-            lambda r: r["svc_name"].lower(),
-            lambda r: r["display_name"].lower(),
-            lambda r: r["svc_status"].lower(),
-            lambda r: r["start_type"].lower(),
+            lambda r: str(r["svc_name"]).lower(),
+            lambda r: str(r["display_name"]).lower(),
+            lambda r: str(r["svc_status"]).lower(),
+            lambda r: str(r["start_type"]).lower(),
             lambda r: r["pid"],
-            lambda r: r["proc_name"].lower(),
+            lambda r: str(r["proc_name"]).lower(),
             lambda r: r["cpu"],
             lambda r: r["mem"],
             lambda r: r["read_bps"],
             lambda r: r["write_bps"],
             lambda r: r["total_bps"],
             lambda r: r["cum_write"],
-            lambda r: r["open_files"].lower(),
+            lambda r: str(r["open_files"]).lower(),
         ]
         return keys[min(col_idx, len(keys) - 1)]
 
-    def _collect_windows_services(self) -> list[dict]:
+    def _collect_windows_services(self) -> list[dict[str, Any]]:
         """取得所有運行中（有 PID）的 Windows 服務清單"""
-        services = []
+        services: list[dict[str, Any]] = []
         try:
             for svc in psutil.win_service_iter():
                 try:
                     info = svc.as_dict()
-                    pid = info.get("pid") or 0
+                    pid = int(info.get("pid") or 0)
                     if pid <= 0:
                         continue
                     services.append(
                         {
-                            "svc_name": info.get("name") or "",
-                            "display_name": info.get("display_name") or "",
-                            "svc_status": info.get("status") or "unknown",
-                            "start_type": info.get("start_type") or "",
+                            "svc_name": str(info.get("name") or ""),
+                            "display_name": str(info.get("display_name") or ""),
+                            "svc_status": str(info.get("status") or "unknown"),
+                            "start_type": str(info.get("start_type") or ""),
                             "pid": pid,
                         }
                     )
@@ -594,7 +620,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             pass
         return services
 
-    def _background_poll_loop(self):
+    def _background_poll_loop(self) -> None:
         """背景執行緒依設定週期採集，並累計存活 PID 的寫入量"""
         num_cpus = psutil.cpu_count(logical=True) or 1
 
@@ -604,7 +630,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
             with self.lock:
                 include_open_files = self.show_open_files
-                interval_sec = self.poll_interval_sec
+                interval_ms = self.poll_interval_ms
 
             services = self._collect_windows_services()
             service_pids = {s["pid"] for s in services if s["pid"] > 0}
@@ -618,8 +644,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self.last_active_map.pop(dead_pid, None)
                 self.proc_cache.pop(dead_pid, None)
 
-            proc_metrics_by_pid: dict[int, dict] = {}
-            active_proc_rows = []
+            proc_metrics_by_pid: dict[int, dict[str, Any]] = {}
+            active_proc_rows: list[dict[str, Any]] = []
 
             for pid in current_pids:
                 if pid == 0 or self.stop_event.is_set():
@@ -675,7 +701,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
                     open_files_summary = get_process_open_files_summary(proc) if include_open_files else "-"
 
-                    entry = {
+                    entry: dict[str, Any] = {
                         "name": name,
                         "pid": pid,
                         "status": status,
@@ -706,7 +732,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     self.last_active_map.pop(pid, None)
                     continue
 
-            active_service_rows = []
+            active_service_rows: list[dict[str, Any]] = []
             for svc in services:
                 spid = svc["pid"]
                 metrics = proc_metrics_by_pid.get(spid)
@@ -744,20 +770,20 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     self._apply_poll_results,
                     active_proc_rows,
                     active_service_rows,
-                    interval_sec,
+                    interval_ms,
                 )
 
             elapsed = time.monotonic() - loop_start
-            sleep_time = max(0.05, float(interval_sec) - elapsed)
+            sleep_time = max(0.05, (interval_ms / 1000.0) - elapsed)
             self.wake_event.clear()
             self.wake_event.wait(sleep_time)
 
     def _apply_poll_results(
         self,
-        proc_rows: list[dict],
-        svc_rows: list[dict],
-        interval_sec: int,
-    ):
+        proc_rows: list[dict[str, Any]],
+        svc_rows: list[dict[str, Any]],
+        interval_ms: int,
+    ) -> None:
         if self.is_exiting:
             return
 
@@ -796,7 +822,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
         limit_str = "未啟用" if threshold_bps == float("inf") else format_rate(threshold_bps)
         self.status_info_label.SetLabel(
-            f"週期：{interval_sec} 秒 | 寫入警報上限：{limit_str} | 寫入超標項目：{alert_count} 個"
+            f"週期：{interval_ms} ms | 寫入警報上限：{limit_str} | 寫入超標項目：{alert_count} 個"
         )
 
         if any_alert:
@@ -804,44 +830,50 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self.SetIcon(self.frame_icon_alert)
                 self.status_badge.SetLabel(" 狀態：超過警報上限 ")
                 self.status_badge.SetBackgroundColour(wx.Colour(220, 38, 38))
-                self.status_badge.GetParent().Layout()
+                parent = self.status_badge.GetParent()
+                if parent is not None:
+                    parent.Layout()
                 self.last_badge_alert = True
-            self.tray_icon.update_state(
-                is_alert=True,
-                tooltip=f"寫入警報！共 {alert_count} 個項目超過 {limit_str}",
-            )
+            if self.tray_icon is not None:
+                self.tray_icon.update_state(
+                    is_alert=True,
+                    tooltip=f"寫入警報！共 {alert_count} 個項目超過 {limit_str}",
+                )
         else:
             if self.last_badge_alert is not False:
                 self.SetIcon(self.frame_icon_normal)
                 self.status_badge.SetLabel(" 狀態：正常 ")
                 self.status_badge.SetBackgroundColour(wx.Colour(22, 163, 74))
-                self.status_badge.GetParent().Layout()
+                parent = self.status_badge.GetParent()
+                if parent is not None:
+                    parent.Layout()
                 self.last_badge_alert = False
-            self.tray_icon.update_state(
-                is_alert=False,
-                tooltip=f"程序寫入監測正常 | 寫入上限：{limit_str}",
-            )
+            if self.tray_icon is not None:
+                self.tray_icon.update_state(
+                    is_alert=False,
+                    tooltip=f"程序寫入監測正常 | 寫入上限：{limit_str}",
+                )
 
-    def on_minimize(self, event):
+    def on_minimize(self, event: wx.IconizeEvent) -> None:
         if event.IsIconized() and not self.is_exiting:
             self.Hide()
         event.Skip()
 
-    def restore_from_tray(self):
+    def restore_from_tray(self) -> None:
         if not self.IsShown():
             self.Show()
         if self.IsIconized():
             self.Iconize(False)
         self.Raise()
 
-    def on_close(self, event):
+    def on_close(self, event: wx.CloseEvent) -> None:
         self.force_close()
 
-    def force_close(self):
+    def force_close(self) -> None:
         self.is_exiting = True
         self.stop_event.set()
         self.wake_event.set()
-        if hasattr(self, "tray_icon") and self.tray_icon:
+        if self.tray_icon is not None:
             self.tray_icon.RemoveIcon()
             self.tray_icon.Destroy()
             self.tray_icon = None
@@ -849,7 +881,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
 
 class ProcessWriteMonitorApp(wx.App):
-    def OnInit(self):
+    def OnInit(self) -> bool:
         frame = ProcessWriteMonitorFrame()
         frame.Show()
         return True

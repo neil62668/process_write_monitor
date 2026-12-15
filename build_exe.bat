@@ -46,7 +46,7 @@ if not exist "%VENV_DIR%" (
     echo   [VENV] Installing required packages for the first time...
     echo ===================================================
     "%VENV_PYTHON%" -m pip install --upgrade pip >nul
-    "%VENV_PYTHON%" -m pip install wxPython psutil pyinstaller
+    "%VENV_PYTHON%" -m pip install wxPython types-psutil psutil pyinstaller
     if !ERRORLEVEL! NEQ 0 (
         echo   ERROR: Failed to install required packages.
         pause
