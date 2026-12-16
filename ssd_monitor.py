@@ -10,12 +10,14 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.2"
-APP_TITLE = "程序大量寫入監測工具"
+__version__ = "1.2.3"
+APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
-APP_WINDOW_HEIGHT = 680
+APP_WINDOW_HEIGHT = 660
 SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
 SASH_POSITION = 220  # 分割線位置
+DETAIL_PANE_HEIGHT = 100  # 詳細資訊面板高度
+PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
 
 
 def is_admin() -> bool:
@@ -612,7 +614,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.detail_text = wx.TextCtrl(
             detail_parent,
             value="點選上方「一般程序」或下方「系統服務」任一列，即可查看詳細資訊。",
-            size=(-1, 95),
+            size=(-1, DETAIL_PANE_HEIGHT),
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP,
         )
         mono_font = wx.Font(
@@ -679,7 +681,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.admin_btn.SetLabel("目前已是管理員權限")
             self.admin_btn.Enable(False)
         else:
-            self.admin_btn.SetLabel("使用管理員權限重啟工具")
+            self.admin_btn.SetLabel("使用系統管理員權限重啟")
             self.admin_btn.Enable(True)
 
     def prompt_and_relaunch_admin(self, force_prompt: bool = False) -> None:
@@ -850,7 +852,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
     def _background_poll_loop(self) -> None:
         """背景執行緒依設定週期採集，並累計存活 PID 的寫入量"""
         num_cpus = psutil.cpu_count(logical=True) or 1
-        enable_perf_log = os.environ.get("SSD_MONITOR_PERF", "1") != "0"
+        enable_perf_log = bool(PRINT_PERF_DEBUG)
 
         while not self.stop_event.is_set():
             loop_start = time.monotonic()
