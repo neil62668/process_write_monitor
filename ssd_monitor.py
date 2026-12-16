@@ -10,14 +10,190 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
 SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
-SASH_POSITION = 220  # 分割線位置
+SASH_POSITION = 200  # 分割線位置
 DETAIL_PANE_HEIGHT = 100  # 詳細資訊面板高度
 PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
+
+THEME_MODES = [
+    "Light",
+    "Dark",
+    "Solarized Light",
+    "Solarized Dark",
+    "Catppuccin Latte",
+    "Catppuccin Frappe",
+    "Catppuccin Macchiato",
+    "Catppuccin Mocha",
+]
+
+THEME_PALETTES: dict[str, dict[str, Any]] = {
+    "light": {
+        "window_bg": (243, 243, 243),
+        "panel_bg": (249, 249, 249),
+        "text_fg": (28, 28, 28),
+        "muted_fg": (95, 95, 95),
+        "input_bg": (255, 255, 255),
+        "input_fg": (28, 28, 28),
+        "list_bg": (255, 255, 255),
+        "list_fg": (28, 28, 28),
+        "alert_bg": (254, 226, 226),
+        "alert_fg": (153, 27, 27),
+        "ok_bg": (22, 163, 74),
+        "ok_fg": (255, 255, 255),
+        "warn_bg": (220, 38, 38),
+        "warn_fg": (255, 255, 255),
+        "dark_titlebar": False,
+    },
+    "dark": {
+        "window_bg": (32, 32, 32),
+        "panel_bg": (39, 39, 39),
+        "text_fg": (243, 243, 243),
+        "muted_fg": (175, 175, 175),
+        "input_bg": (45, 45, 45),
+        "input_fg": (243, 243, 243),
+        "list_bg": (28, 28, 28),
+        "list_fg": (235, 235, 235),
+        "alert_bg": (92, 24, 28),
+        "alert_fg": (254, 202, 202),
+        "ok_bg": (21, 128, 61),
+        "ok_fg": (255, 255, 255),
+        "warn_bg": (185, 28, 28),
+        "warn_fg": (255, 255, 255),
+        "dark_titlebar": True,
+    },
+    "solarized_light": {
+        # Solarized palette (base3=#fdf6e3, base2=#eee8d5, base01=#586e75, base00=#657b83, green=#859900, red=#dc322f)
+        "window_bg": (253, 246, 227),
+        "panel_bg": (238, 232, 213),
+        "text_fg": (88, 110, 117),
+        "muted_fg": (101, 123, 131),
+        "input_bg": (253, 246, 227),
+        "input_fg": (101, 123, 131),
+        "list_bg": (253, 246, 227),
+        "list_fg": (88, 110, 117),
+        "alert_bg": (238, 232, 213),
+        "alert_fg": (220, 50, 47),
+        "ok_bg": (133, 153, 0),
+        "ok_fg": (253, 246, 227),
+        "warn_bg": (220, 50, 47),
+        "warn_fg": (253, 246, 227),
+        "dark_titlebar": False,
+    },
+    "solarized_dark": {
+        # Solarized palette (base03=#002b36, base02=#073642, base0=#839496, base1=#93a1a1, green=#859900, red=#dc322f)
+        "window_bg": (0, 43, 54),
+        "panel_bg": (7, 54, 66),
+        "text_fg": (131, 148, 150),
+        "muted_fg": (147, 161, 161),
+        "input_bg": (7, 54, 66),
+        "input_fg": (147, 161, 161),
+        "list_bg": (0, 43, 54),
+        "list_fg": (131, 148, 150),
+        "alert_bg": (7, 54, 66),
+        "alert_fg": (220, 50, 47),
+        "ok_bg": (133, 153, 0),
+        "ok_fg": (253, 246, 227),
+        "warn_bg": (220, 50, 47),
+        "warn_fg": (253, 246, 227),
+        "dark_titlebar": True,
+    },
+    "catppuccin_latte": {
+        # Catppuccin Latte (Base=#eff1f5, Mantle=#e6e9ef, Surface0=#ccd0da, Text=#4c4f69, Subtext0=#6c6f85, Green=#40a02b, Red=#d20f39)
+        "window_bg": (239, 241, 245),
+        "panel_bg": (230, 233, 239),
+        "text_fg": (76, 79, 105),
+        "muted_fg": (108, 111, 133),
+        "input_bg": (239, 241, 245),
+        "input_fg": (76, 79, 105),
+        "list_bg": (239, 241, 245),
+        "list_fg": (76, 79, 105),
+        "alert_bg": (204, 208, 218),
+        "alert_fg": (210, 15, 57),
+        "ok_bg": (64, 160, 43),
+        "ok_fg": (239, 241, 245),
+        "warn_bg": (210, 15, 57),
+        "warn_fg": (239, 241, 245),
+        "dark_titlebar": False,
+    },
+    "catppuccin_frappe": {
+        # Catppuccin Frappe (Base=#303446, Mantle=#292c3c, Surface0=#414559, Text=#c6d0f5, Subtext0=#a5adce, Green=#a6d189, Red=#e78284)
+        "window_bg": (48, 52, 70),
+        "panel_bg": (41, 44, 60),
+        "text_fg": (198, 208, 245),
+        "muted_fg": (165, 173, 206),
+        "input_bg": (48, 52, 70),
+        "input_fg": (198, 208, 245),
+        "list_bg": (48, 52, 70),
+        "list_fg": (198, 208, 245),
+        "alert_bg": (65, 69, 89),
+        "alert_fg": (231, 130, 132),
+        "ok_bg": (166, 209, 137),
+        "ok_fg": (48, 52, 70),
+        "warn_bg": (231, 130, 132),
+        "warn_fg": (48, 52, 70),
+        "dark_titlebar": True,
+    },
+    "catppuccin_macchiato": {
+        # Catppuccin Macchiato (Base=#24273a, Mantle=#1e2030, Surface0=#363a4f, Text=#cad3f5, Subtext0=#a5adcb, Green=#a6da95, Red=#ed8796)
+        "window_bg": (36, 39, 58),
+        "panel_bg": (30, 32, 48),
+        "text_fg": (202, 211, 245),
+        "muted_fg": (165, 173, 203),
+        "input_bg": (36, 39, 58),
+        "input_fg": (202, 211, 245),
+        "list_bg": (36, 39, 58),
+        "list_fg": (202, 211, 245),
+        "alert_bg": (54, 58, 79),
+        "alert_fg": (237, 135, 150),
+        "ok_bg": (166, 218, 149),
+        "ok_fg": (36, 39, 58),
+        "warn_bg": (237, 135, 150),
+        "warn_fg": (36, 39, 58),
+        "dark_titlebar": True,
+    },
+    "catppuccin_mocha": {
+        # Catppuccin Mocha (Base=#1e1e2e, Mantle=#181825, Surface0=#313244, Text=#cdd6f4, Subtext0=#a6adc8, Green=#a6e3a1, Red=#f38ba8)
+        "window_bg": (30, 30, 46),
+        "panel_bg": (24, 24, 37),
+        "text_fg": (205, 214, 244),
+        "muted_fg": (166, 173, 200),
+        "input_bg": (30, 30, 46),
+        "input_fg": (205, 214, 244),
+        "list_bg": (30, 30, 46),
+        "list_fg": (205, 214, 244),
+        "alert_bg": (49, 50, 68),
+        "alert_fg": (243, 139, 168),
+        "ok_bg": (166, 227, 161),
+        "ok_fg": (30, 30, 46),
+        "warn_bg": (243, 139, 168),
+        "warn_fg": (30, 30, 46),
+        "dark_titlebar": True,
+    },
+}
+
+
+def apply_windows_titlebar_theme(hwnd: int | None, is_dark: bool) -> None:
+    """嘗試同步 Windows 視窗標題列深淺色（DWMWA_USE_IMMERSIVE_DARK_MODE）"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        val = ctypes.c_int(1 if is_dark else 0)
+        for attr in (20, 19):
+            hr = dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_ulong(attr),
+                ctypes.byref(val),
+                ctypes.sizeof(val),
+            )
+            if hr == 0:
+                break
+    except Exception:
+        pass
 
 
 def is_admin() -> bool:
@@ -341,6 +517,18 @@ class VirtualDataListCtrl(wx.ListCtrl):
 
         self.set_columns(columns)
 
+    def apply_theme(self, palette: dict[str, Any]) -> None:
+        list_bg = wx.Colour(*palette["list_bg"])
+        list_fg = wx.Colour(*palette["list_fg"])
+        self.SetBackgroundColour(list_bg)
+        self.SetForegroundColour(list_fg)
+        self.alert_attr.SetBackgroundColour(wx.Colour(*palette["alert_bg"]))
+        self.alert_attr.SetTextColour(wx.Colour(*palette["alert_fg"]))
+        if self.rows:
+            self.RefreshItems(0, len(self.rows) - 1)
+        else:
+            self.Refresh()
+
     def set_columns(
         self,
         columns: Sequence[tuple[str, int, wx.ListColumnFormat, str]],
@@ -551,6 +739,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self._context_target_svc_display: str = ""
         self._menu_popup_open: bool = False
 
+        self.theme_mode: str = "Light"
+        self.active_theme: str = "light"
         self.show_cpu: bool = False
         self.show_mem: bool = False
 
@@ -658,17 +848,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.hold_input.Bind(wx.EVT_TEXT, self.on_hold_changed)
         row1.Add(self.hold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        row1.Add(wx.StaticText(panel, label="顯示欄位："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.cpu_cb = wx.CheckBox(panel, label="CPU")
-        self.cpu_cb.SetValue(self.show_cpu)
-        self.cpu_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
-        row1.Add(self.cpu_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
-
-        self.mem_cb = wx.CheckBox(panel, label="記憶體")
-        self.mem_cb.SetValue(self.show_mem)
-        self.mem_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
-        row1.Add(self.mem_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
-
         self.reset_cum_btn = wx.Button(panel, label="重設累積寫入")
         self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
         row1.Add(self.reset_cum_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
@@ -677,7 +856,27 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.admin_btn.Bind(wx.EVT_BUTTON, lambda event: self.prompt_and_relaunch_admin(force_prompt=False))
         row1.Add(self.admin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
 
+        row2 = wx.BoxSizer(wx.HORIZONTAL)
+
+        row2.Add(wx.StaticText(panel, label="顯示欄位："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.cpu_cb = wx.CheckBox(panel, label="CPU")
+        self.cpu_cb.SetValue(self.show_cpu)
+        self.cpu_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
+        row2.Add(self.cpu_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+
+        self.mem_cb = wx.CheckBox(panel, label="記憶體")
+        self.mem_cb.SetValue(self.show_mem)
+        self.mem_cb.Bind(wx.EVT_CHECKBOX, self.on_column_toggle)
+        row2.Add(self.mem_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        row2.Add(wx.StaticText(panel, label="外觀主題："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.theme_choice = wx.Choice(panel, choices=THEME_MODES)
+        self.theme_choice.SetSelection(0)
+        self.theme_choice.Bind(wx.EVT_CHOICE, self.on_theme_changed)
+        row2.Add(self.theme_choice, 0, wx.ALIGN_CENTER_VERTICAL)
+
         top_box.Add(row1, 0, wx.ALL | wx.EXPAND, 8)
+        top_box.Add(row2, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
         main_sizer.Add(top_box, 0, wx.ALL | wx.EXPAND, 8)
 
         status_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -743,7 +942,14 @@ class ProcessWriteMonitorFrame(wx.Frame):
         detail_box.Add(self.detail_text, 1, wx.ALL | wx.EXPAND, 6)
         main_sizer.Add(detail_box, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
+        self._root_panel = panel
+        self._top_box = top_box
+        self._top_pane = top_pane
+        self._bottom_pane = bottom_pane
+        self._detail_box = detail_box
+
         panel.SetSizer(main_sizer)
+        self._apply_theme(force=True)
 
     def _set_pinned_proc(self, pid: int | None, row_idx: int | None = None) -> None:
         """設定目前因左/右鍵點選而固定位置與保留的一般程序 PID"""
@@ -1309,6 +1515,106 @@ class ProcessWriteMonitorFrame(wx.Frame):
         except ValueError:
             pass
 
+    def _resolve_theme_name(self) -> str:
+        if self.theme_mode in ("Dark", "深色"):
+            return "dark"
+        if self.theme_mode == "Solarized Light":
+            return "solarized_light"
+        if self.theme_mode == "Solarized Dark":
+            return "solarized_dark"
+        if self.theme_mode == "Catppuccin Latte":
+            return "catppuccin_latte"
+        if self.theme_mode == "Catppuccin Frappe":
+            return "catppuccin_frappe"
+        if self.theme_mode == "Catppuccin Macchiato":
+            return "catppuccin_macchiato"
+        if self.theme_mode == "Catppuccin Mocha":
+            return "catppuccin_mocha"
+        return "light"
+
+    def on_theme_changed(self, event: wx.Event) -> None:
+        sel = self.theme_choice.GetStringSelection()
+        if sel in THEME_MODES:
+            self.theme_mode = sel
+            self._apply_theme(force=True)
+
+    def _apply_theme(self, force: bool = False) -> None:
+        resolved = self._resolve_theme_name()
+        if not force and resolved == self.active_theme:
+            return
+        self.active_theme = resolved
+        palette = THEME_PALETTES.get(resolved, THEME_PALETTES["light"])
+
+        win_bg = wx.Colour(*palette["window_bg"])
+        panel_bg = wx.Colour(*palette["panel_bg"])
+        text_fg = wx.Colour(*palette["text_fg"])
+        input_bg = wx.Colour(*palette["input_bg"])
+        input_fg = wx.Colour(*palette["input_fg"])
+
+        self.SetBackgroundColour(win_bg)
+        self.SetForegroundColour(text_fg)
+        self._root_panel.SetBackgroundColour(win_bg)
+        self._root_panel.SetForegroundColour(text_fg)
+
+        self._top_box.GetStaticBox().SetBackgroundColour(win_bg)
+        self._top_box.GetStaticBox().SetForegroundColour(text_fg)
+        self._detail_box.GetStaticBox().SetBackgroundColour(win_bg)
+        self._detail_box.GetStaticBox().SetForegroundColour(text_fg)
+
+        self._top_pane.SetBackgroundColour(panel_bg)
+        self._top_pane.SetForegroundColour(text_fg)
+        self._bottom_pane.SetBackgroundColour(panel_bg)
+        self._bottom_pane.SetForegroundColour(text_fg)
+        self.splitter.SetBackgroundColour(win_bg)
+
+        for lbl in (
+            self.status_info_label,
+            self.proc_header_label,
+            self.svc_header_label,
+        ):
+            lbl.SetForegroundColour(text_fg)
+
+        for child in self._root_panel.GetChildren():
+            if isinstance(child, wx.StaticText) and child is not self.status_badge:
+                child.SetForegroundColour(text_fg)
+            elif isinstance(child, wx.CheckBox):
+                child.SetForegroundColour(text_fg)
+
+        for ctrl in (
+            self.threshold_input,
+            self.interval_input,
+            self.hold_input,
+        ):
+            ctrl.SetBackgroundColour(input_bg)
+            ctrl.SetForegroundColour(input_fg)
+
+        for choice_ctrl in (self.unit_choice, self.theme_choice):
+            choice_ctrl.SetBackgroundColour(input_bg)
+            choice_ctrl.SetForegroundColour(input_fg)
+
+        self.detail_text.SetBackgroundColour(input_bg)
+        self.detail_text.SetForegroundColour(input_fg)
+
+        self.proc_list.apply_theme(palette)
+        self.svc_list.apply_theme(palette)
+
+        is_alert = bool(self.last_badge_alert)
+        if is_alert:
+            self.status_badge.SetBackgroundColour(wx.Colour(*palette["warn_bg"]))
+            self.status_badge.SetForegroundColour(wx.Colour(*palette["warn_fg"]))
+        else:
+            self.status_badge.SetBackgroundColour(wx.Colour(*palette["ok_bg"]))
+            self.status_badge.SetForegroundColour(wx.Colour(*palette["ok_fg"]))
+
+        try:
+            hwnd = int(self.GetHandle()) if self.GetHandle() else None
+        except Exception:
+            hwnd = None
+        apply_windows_titlebar_theme(hwnd, bool(palette["dark_titlebar"]))
+
+        self._root_panel.Refresh()
+        self.Refresh()
+
     def on_hold_changed(self, event: wx.Event) -> None:
         raw = self.hold_input.GetValue().strip()
         if not raw:
@@ -1745,6 +2051,9 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if self.is_exiting or self._menu_popup_open:
             return
 
+        self._apply_theme(force=False)
+        palette = THEME_PALETTES.get(self.active_theme, THEME_PALETTES["light"])
+
         threshold_bps = self._get_threshold_bytes_per_sec()
         alert_count = 0
 
@@ -1806,7 +2115,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             if self.last_badge_alert is not True:
                 self.SetIcon(self.frame_icon_alert)
                 self.status_badge.SetLabel(" 狀態：超過警報上限 ")
-                self.status_badge.SetBackgroundColour(wx.Colour(220, 38, 38))
+                self.status_badge.SetBackgroundColour(wx.Colour(*palette["warn_bg"]))
+                self.status_badge.SetForegroundColour(wx.Colour(*palette["warn_fg"]))
                 parent = self.status_badge.GetParent()
                 if parent is not None:
                     parent.Layout()
@@ -1820,7 +2130,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             if self.last_badge_alert is not False:
                 self.SetIcon(self.frame_icon_normal)
                 self.status_badge.SetLabel(" 狀態：正常 ")
-                self.status_badge.SetBackgroundColour(wx.Colour(22, 163, 74))
+                self.status_badge.SetBackgroundColour(wx.Colour(*palette["ok_bg"]))
+                self.status_badge.SetForegroundColour(wx.Colour(*palette["ok_fg"]))
                 parent = self.status_badge.GetParent()
                 if parent is not None:
                     parent.Layout()
