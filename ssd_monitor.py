@@ -10,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -29,7 +29,7 @@ def is_admin() -> bool:
 
 
 def relaunch_as_admin() -> bool:
-    """使用 UAC (runas) 以系統管理員權限重新啟動目前工具"""
+    """使用 UAC (runas) 以系統管理員權限重啟"""
     try:
         if getattr(sys, "frozen", False):
             executable = sys.executable
@@ -414,7 +414,7 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         menu = wx.Menu()
         menu.Append(self.ID_RESTORE, "還原視窗")
         if not is_admin():
-            menu.Append(self.ID_ADMIN, "使用管理員權限重啟工具")
+            menu.Append(self.ID_ADMIN, "使用系統管理員權限重啟")
         menu.AppendSeparator()
         menu.Append(self.ID_EXIT, "結束工具")
         return menu
@@ -673,7 +673,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
         row1.Add(self.reset_cum_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        self.admin_btn = wx.Button(panel, label="使用管理員權限重啟工具")
+        self.admin_btn = wx.Button(panel, label="使用系統管理員權限重啟")
         self.admin_btn.Bind(wx.EVT_BUTTON, lambda event: self.prompt_and_relaunch_admin(force_prompt=False))
         row1.Add(self.admin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
 
@@ -983,7 +983,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             dlg = wx.MessageDialog(
                 self,
                 f"目前為「一般權限」，{action_label}服務「{label}」通常需要系統管理員 (UAC) 權限。\n\n"
-                "是否立即以系統管理員權限重新啟動工具？",
+                "是否立即以系統管理員權限重啟？",
                 "需要系統管理員權限 (UAC)",
                 wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
             )
@@ -1262,7 +1262,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         role_text = "系統管理員" if self.admin_mode else "一般權限"
         self.SetTitle(f"{APP_TITLE} v{__version__} [{role_text}]")
         if self.admin_mode:
-            self.admin_btn.SetLabel("目前已是管理員權限")
+            self.admin_btn.SetLabel("目前已是系統管理員權限")
             self.admin_btn.Enable(False)
         else:
             self.admin_btn.SetLabel("使用系統管理員權限重啟")
@@ -1277,7 +1277,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             dlg = wx.MessageDialog(
                 self,
                 "部分系統服務與受保護程序需要系統管理員 (UAC) 權限才能完整讀取 I/O 與開啟檔案。\n\n"
-                "是否立即以系統管理員權限重新啟動？",
+                "是否立即以系統管理員權限重啟？",
                 "需要系統管理員權限 (UAC)",
                 wx.YES_NO | wx.ICON_WARNING,
             )
@@ -1627,7 +1627,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     }
                     proc_metrics_by_pid[pid] = entry
 
-                    if pid not in service_pids:
+                    if pid not in service_pids and (cum_write > 0.0 or is_pinned):
                         active_proc_rows.append(entry)
 
                 except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
@@ -1649,7 +1649,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             for svc in services:
                 spid = svc["pid"]
                 metrics = proc_metrics_by_pid.get(spid)
-                if not metrics:
+                if not metrics or float(metrics.get("cum_write", 0.0)) <= 0.0:
                     continue
 
                 active_service_rows.append(
