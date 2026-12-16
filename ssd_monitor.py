@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import ctypes
+import subprocess
 import threading
 from collections.abc import Sequence
 from typing import Any
@@ -10,7 +11,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -49,6 +50,66 @@ def relaunch_as_admin() -> bool:
         )
         return int(ret) > 32
     except Exception:
+        return False
+
+
+class _SHELLEXECUTEINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("fMask", ctypes.c_ulong),
+        ("hwnd", ctypes.c_void_p),
+        ("lpVerb", ctypes.c_wchar_p),
+        ("lpFile", ctypes.c_wchar_p),
+        ("lpParameters", ctypes.c_wchar_p),
+        ("lpDirectory", ctypes.c_wchar_p),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", ctypes.c_void_p),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", ctypes.c_wchar_p),
+        ("hkeyClass", ctypes.c_void_p),
+        ("dwHotKey", ctypes.c_ulong),
+        ("hIconOrMonitor", ctypes.c_void_p),
+        ("hProcess", ctypes.c_void_p),
+    ]
+
+
+SEE_MASK_INVOKEIDLIST = 0x0000000C
+SW_SHOWNORMAL = 1
+
+
+def show_file_properties_dialog(file_path: str, hwnd: int | None = None) -> bool:
+    """開啟 Windows 檔案的「內容」視窗"""
+    if not file_path or not os.path.exists(file_path):
+        return False
+    try:
+        sei = _SHELLEXECUTEINFO()
+        sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFO)
+        sei.fMask = SEE_MASK_INVOKEIDLIST
+        sei.hwnd = hwnd
+        sei.lpVerb = "properties"
+        sei.lpFile = os.path.abspath(file_path)
+        sei.nShow = SW_SHOWNORMAL
+        return bool(ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)))
+    except Exception:
+        return False
+
+
+def open_file_location_in_explorer(file_path: str) -> bool:
+    """在 Windows 檔案總管開啟檔案所在目錄並選取該檔案"""
+    if not file_path or not os.path.exists(file_path):
+        return False
+    abs_path = os.path.abspath(file_path)
+    try:
+        subprocess.Popen(["explorer.exe", f"/select,{abs_path}"])
+        return True
+    except Exception:
+        try:
+            folder = os.path.dirname(abs_path)
+            if os.path.isdir(folder):
+                os.startfile(folder)
+                return True
+        except Exception:
+            pass
         return False
 
 
@@ -371,6 +432,39 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     tray_icon: SSDTrayIcon | None = None
 
+    ID_PROC_END_TASK = wx.NewIdRef()
+    ID_PROC_END_TREE = wx.NewIdRef()
+    ID_PROC_OPEN_LOCATION = wx.NewIdRef()
+    ID_PROC_PROPERTIES = wx.NewIdRef()
+
+    ID_SVC_STOP = wx.NewIdRef()
+    ID_SVC_RESTART = wx.NewIdRef()
+
+    SC_MANAGER_CONNECT = 0x0001
+    SERVICE_STOP = 0x0020
+    SERVICE_START = 0x0010
+    SERVICE_CONTROL_STOP = 0x0001
+
+    CRITICAL_SERVICES: set[str] = {
+        "eventlog",
+        "rpcss",
+        "dcomlaunch",
+        "lsm",
+        "winmgmt",
+        "schedule",
+    }
+
+    class _SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", ctypes.c_ulong),
+            ("dwCurrentState", ctypes.c_ulong),
+            ("dwControlsAccepted", ctypes.c_ulong),
+            ("dwWin32ExitCode", ctypes.c_ulong),
+            ("dwServiceSpecificExitCode", ctypes.c_ulong),
+            ("dwCheckPoint", ctypes.c_ulong),
+            ("dwWaitHint", ctypes.c_ulong),
+        ]
+
     BASE_PROC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
         ("程序名稱", 280, wx.LIST_FORMAT_LEFT, "name"),
         ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid"),
@@ -446,6 +540,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.selected_source: str | None = None
         self.selected_pid: int | None = None
         self.selected_svc_name: str | None = None
+        self._context_target_pid: int | None = None
+        self._context_target_name: str = ""
+        self._context_target_svc_name: str = ""
+        self._context_target_svc_display: str = ""
+        self._menu_popup_open: bool = False
 
         self.show_cpu: bool = False
         self.show_mem: bool = False
@@ -472,8 +571,18 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.proc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_proc_col_click)
         self.proc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_proc_selected)
+        self.proc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_proc_context_menu)
         self.svc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_svc_col_click)
         self.svc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_svc_selected)
+        self.svc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_svc_context_menu)
+
+        self.Bind(wx.EVT_MENU, self.on_proc_end_task, id=self.ID_PROC_END_TASK)
+        self.Bind(wx.EVT_MENU, self.on_proc_end_tree, id=self.ID_PROC_END_TREE)
+        self.Bind(wx.EVT_MENU, self.on_proc_open_location, id=self.ID_PROC_OPEN_LOCATION)
+        self.Bind(wx.EVT_MENU, self.on_proc_properties, id=self.ID_PROC_PROPERTIES)
+
+        self.Bind(wx.EVT_MENU, self.on_svc_stop, id=self.ID_SVC_STOP)
+        self.Bind(wx.EVT_MENU, self.on_svc_restart, id=self.ID_SVC_RESTART)
 
         self.worker_thread = threading.Thread(target=self._background_poll_loop, daemon=True)
         self.worker_thread.start()
@@ -629,6 +738,437 @@ class ProcessWriteMonitorFrame(wx.Frame):
         main_sizer.Add(detail_box, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
         panel.SetSizer(main_sizer)
+
+    def _build_proc_context_menu(self, pid: int, has_exe: bool) -> wx.Menu:
+        menu = wx.Menu()
+        menu.Append(self.ID_PROC_END_TASK, "結束工作")
+        menu.Append(self.ID_PROC_END_TREE, "結束處理程序樹狀目錄")
+        menu.AppendSeparator()
+        open_loc_item = menu.Append(self.ID_PROC_OPEN_LOCATION, "開啟檔案位置")
+        props_item = menu.Append(self.ID_PROC_PROPERTIES, "內容")
+        open_loc_item.Enable(has_exe)
+        props_item.Enable(has_exe)
+        return menu
+
+    def _build_svc_context_menu(self) -> wx.Menu:
+        menu = wx.Menu()
+        menu.Append(self.ID_SVC_STOP, "停止")
+        menu.Append(self.ID_SVC_RESTART, "重新啟動")
+        return menu
+
+    def _popup_proc_context_menu_for_row(self, row_idx: int, screen_pos: wx.Point | None = None) -> None:
+        if self._menu_popup_open:
+            return
+        if row_idx < 0 or row_idx >= len(self.proc_list.rows):
+            return
+
+        self.proc_list.Select(row_idx)
+        self.proc_list.Focus(row_idx)
+
+        row = self.proc_list.rows[row_idx]
+        pid_val = row.get("pid")
+        if not isinstance(pid_val, int):
+            return
+
+        self.handle_proc_selected(pid_val)
+        self._context_target_pid = pid_val
+        self._context_target_name = str(row.get("name", f"PID {pid_val}"))
+
+        exe_path = self._get_existing_exe_path(pid_val)
+        menu = self._build_proc_context_menu(pid_val, has_exe=bool(exe_path))
+
+        self._menu_popup_open = True
+        try:
+            if screen_pos is not None:
+                client_pos = self.proc_list.ScreenToClient(screen_pos)
+                self.proc_list.PopupMenu(menu, client_pos)
+            else:
+                self.proc_list.PopupMenu(menu)
+        finally:
+            menu.Destroy()
+            self._menu_popup_open = False
+            self.proc_list.Refresh()
+            self.proc_list.Update()
+            wx.YieldIfNeeded()
+
+    def _popup_svc_context_menu_for_row(self, row_idx: int, screen_pos: wx.Point | None = None) -> None:
+        if self._menu_popup_open:
+            return
+        if row_idx < 0 or row_idx >= len(self.svc_list.rows):
+            return
+
+        self.svc_list.Select(row_idx)
+        self.svc_list.Focus(row_idx)
+
+        row = self.svc_list.rows[row_idx]
+        svc_name = str(row.get("svc_name", "")).strip()
+        if not svc_name:
+            return
+        display_name = str(row.get("display_name", "")).strip() or svc_name
+
+        self.selected_source = "svc"
+        self.selected_svc_name = svc_name
+        self.selected_pid = int(row.get("pid", 0))
+        self._refresh_detail_panel()
+
+        self._context_target_svc_name = svc_name
+        self._context_target_svc_display = display_name
+
+        menu = self._build_svc_context_menu()
+
+        self._menu_popup_open = True
+        try:
+            if screen_pos is not None:
+                client_pos = self.svc_list.ScreenToClient(screen_pos)
+                self.svc_list.PopupMenu(menu, client_pos)
+            else:
+                self.svc_list.PopupMenu(menu)
+        finally:
+            menu.Destroy()
+            self._menu_popup_open = False
+            self.svc_list.Refresh()
+            self.svc_list.Update()
+            wx.YieldIfNeeded()
+
+    def on_proc_context_menu(self, event: wx.ContextMenuEvent) -> None:
+        if self._menu_popup_open:
+            return
+        pos = event.GetPosition()
+        if pos == wx.DefaultPosition:
+            sel_idx = self.proc_list.GetFirstSelected()
+            if sel_idx >= 0:
+                self._popup_proc_context_menu_for_row(sel_idx)
+            return
+        client_pos = self.proc_list.ScreenToClient(pos)
+        hit_idx, _ = self.proc_list.HitTest(client_pos)
+        if hit_idx >= 0:
+            self._popup_proc_context_menu_for_row(hit_idx, screen_pos=pos)
+
+    def on_svc_context_menu(self, event: wx.ContextMenuEvent) -> None:
+        if self._menu_popup_open:
+            return
+        pos = event.GetPosition()
+        if pos == wx.DefaultPosition:
+            sel_idx = self.svc_list.GetFirstSelected()
+            if sel_idx >= 0:
+                self._popup_svc_context_menu_for_row(sel_idx)
+            return
+        client_pos = self.svc_list.ScreenToClient(pos)
+        hit_idx, _ = self.svc_list.HitTest(client_pos)
+        if hit_idx >= 0:
+            self._popup_svc_context_menu_for_row(hit_idx, screen_pos=pos)
+
+    def _get_existing_exe_path(self, pid: int) -> str | None:
+        exe = self._get_exe_path_label(pid)
+        if exe and not exe.startswith("無法取得") and os.path.isfile(exe):
+            return exe
+        return None
+
+    def _get_target_proc_info(self) -> tuple[int, str] | None:
+        pid = self._context_target_pid if self._context_target_pid is not None else self.selected_pid
+        if pid is None:
+            return None
+        name = self._context_target_name
+        if not name:
+            row = next((r for r in self.latest_proc_rows if r.get("pid") == pid), None)
+            name = str(row.get("name", f"PID {pid}")) if row else f"PID {pid}"
+        return pid, name
+
+    def _get_target_svc_info(self) -> tuple[str, str] | None:
+        svc_name = self._context_target_svc_name or (self.selected_svc_name or "")
+        if not svc_name:
+            return None
+        display_name = self._context_target_svc_display
+        if not display_name:
+            row = next((r for r in self.latest_svc_rows if r.get("svc_name") == svc_name), None)
+            display_name = str(row.get("display_name", "")).strip() if row else ""
+        return svc_name, (display_name or svc_name)
+
+    def on_proc_end_task(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_proc_info()
+        if target is not None:
+            wx.CallAfter(self._run_proc_end_task, target[0], target[1])
+
+    def on_proc_end_tree(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_proc_info()
+        if target is not None:
+            wx.CallAfter(self._run_proc_end_tree, target[0], target[1])
+
+    def on_proc_open_location(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_proc_info()
+        if target is not None:
+            wx.CallAfter(self._run_proc_open_location, target[0], target[1])
+
+    def on_proc_properties(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_proc_info()
+        if target is not None:
+            wx.CallAfter(self._run_proc_properties, target[0], target[1])
+
+    def on_svc_stop(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_svc_info()
+        if target is not None:
+            wx.CallAfter(self._run_svc_stop, target[0], target[1])
+
+    def on_svc_restart(self, event: wx.CommandEvent) -> None:
+        target = self._get_target_svc_info()
+        if target is not None:
+            wx.CallAfter(self._run_svc_restart, target[0], target[1])
+
+    def _trigger_immediate_svc_refresh(self) -> None:
+        with self.lock:
+            self._last_svc_scan_mono = 0.0
+        self.wake_event.set()
+
+    def _wait_for_service_status(self, svc_name: str, target_statuses: set[str], timeout: float = 5.0) -> None:
+        """輪詢等待 Windows 服務進入目標狀態"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                status = psutil.win_service_get(svc_name).status()
+                if status in target_statuses:
+                    return
+            except psutil.NoSuchProcess:
+                return
+            except Exception:
+                return
+            time.sleep(0.2)
+
+    def _confirm_service_action(self, svc_name: str, display_name: str, action_label: str) -> bool:
+        """執行停止或重啟服務前的 UAC 權限檢查、防呆確認與關鍵服務警告"""
+        label = f"{display_name} ({svc_name})" if display_name != svc_name else svc_name
+        if not self.admin_mode:
+            dlg = wx.MessageDialog(
+                self,
+                f"目前為「一般權限」，{action_label}服務「{label}」通常需要系統管理員 (UAC) 權限。\n\n"
+                "是否立即以系統管理員權限重新啟動工具？",
+                "需要系統管理員權限 (UAC)",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+            )
+            ans = dlg.ShowModal()
+            dlg.Destroy()
+            if ans == wx.ID_YES:
+                self.prompt_and_relaunch_admin(force_prompt=False)
+            return False
+
+        is_critical = svc_name.lower() in self.CRITICAL_SERVICES
+        warning_prefix = (
+            "【高風險警告】此服務屬於系統核心或關鍵元件，停止或重啟可能導致系統異常或相依服務中斷！\n\n"
+            if is_critical
+            else ""
+        )
+        icon_flag = wx.ICON_WARNING if is_critical else wx.ICON_QUESTION
+        dlg = wx.MessageDialog(
+            self,
+            f"{warning_prefix}確定要「{action_label}」服務：\n{label} 嗎？",
+            f"確認{action_label}服務",
+            wx.YES_NO | wx.NO_DEFAULT | icon_flag,
+        )
+        ans = dlg.ShowModal()
+        dlg.Destroy()
+        return ans == wx.ID_YES
+
+    @classmethod
+    def _scm_control_service(cls, svc_name: str, action: str) -> tuple[bool, str]:
+        """透過 advapi32.dll 直接向 Windows SCM 發送停止或啟動服務指令"""
+        advapi32 = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+
+        advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+        advapi32.OpenSCManagerW.restype = ctypes.c_void_p
+        advapi32.OpenServiceW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_ulong]
+        advapi32.OpenServiceW.restype = ctypes.c_void_p
+        advapi32.ControlService.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(cls._SERVICE_STATUS)]
+        advapi32.ControlService.restype = ctypes.c_int
+        advapi32.StartServiceW.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+        advapi32.StartServiceW.restype = ctypes.c_int
+        advapi32.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+        advapi32.CloseServiceHandle.restype = ctypes.c_int
+
+        desired_access = cls.SERVICE_STOP if action == "stop" else cls.SERVICE_START
+        scm_handle = advapi32.OpenSCManagerW(None, None, cls.SC_MANAGER_CONNECT)
+        if not scm_handle:
+            err = kernel32.GetLastError()
+            return False, f"開啟服務管理員失敗（Win32 錯誤碼：{err}）"
+
+        svc_handle = None
+        try:
+            svc_handle = advapi32.OpenServiceW(scm_handle, svc_name, desired_access)
+            if not svc_handle:
+                err = kernel32.GetLastError()
+                return False, f"開啟服務控制代碼失敗（Win32 錯誤碼：{err}）"
+
+            if action == "stop":
+                status = cls._SERVICE_STATUS()
+                ok = advapi32.ControlService(svc_handle, cls.SERVICE_CONTROL_STOP, ctypes.byref(status))
+                if not ok:
+                    err = kernel32.GetLastError()
+                    return False, f"發送停止指令失敗（Win32 錯誤碼：{err}）"
+                return True, ""
+
+            if action == "start":
+                ok = advapi32.StartServiceW(svc_handle, 0, None)
+                if not ok:
+                    err = kernel32.GetLastError()
+                    return False, f"發送啟動指令失敗（Win32 錯誤碼：{err}）"
+                return True, ""
+
+            return False, f"不支援的操作：{action}"
+        finally:
+            if svc_handle:
+                advapi32.CloseServiceHandle(svc_handle)
+            if scm_handle:
+                advapi32.CloseServiceHandle(scm_handle)
+
+    def _run_svc_stop(self, svc_name: str, display_name: str) -> None:
+        if not self._confirm_service_action(svc_name, display_name, "停止"):
+            return
+        label = f"{display_name} ({svc_name})" if display_name != svc_name else svc_name
+        ok, err_msg = self._scm_control_service(svc_name, "stop")
+        if ok:
+            self._wait_for_service_status(svc_name, {"stopped"}, timeout=5.0)
+            self._trigger_immediate_svc_refresh()
+            return
+        wx.MessageBox(f"停止服務 {label} 失敗：\n{err_msg}", "停止服務失敗", wx.OK | wx.ICON_WARNING, self)
+
+    def _run_svc_restart(self, svc_name: str, display_name: str) -> None:
+        if not self._confirm_service_action(svc_name, display_name, "重新啟動"):
+            return
+        label = f"{display_name} ({svc_name})" if display_name != svc_name else svc_name
+        current_status = ""
+        try:
+            current_status = psutil.win_service_get(svc_name).status()
+        except Exception:
+            current_status = ""
+
+        if current_status != "stopped":
+            stop_ok, stop_err = self._scm_control_service(svc_name, "stop")
+            if stop_ok:
+                self._wait_for_service_status(svc_name, {"stopped"}, timeout=5.0)
+            else:
+                try:
+                    latest_status = psutil.win_service_get(svc_name).status()
+                except Exception:
+                    latest_status = ""
+                if latest_status != "stopped":
+                    wx.MessageBox(
+                        f"重新啟動服務 {label} 失敗（停止階段錯誤）：\n{stop_err}",
+                        "錯誤",
+                        wx.OK | wx.ICON_ERROR,
+                        self,
+                    )
+                    return
+
+        start_ok, start_err = self._scm_control_service(svc_name, "start")
+        if start_ok:
+            self._wait_for_service_status(svc_name, {"running"}, timeout=5.0)
+            self._trigger_immediate_svc_refresh()
+        else:
+            wx.MessageBox(
+                f"重新啟動服務 {label} 失敗（啟動階段錯誤）：\n{start_err}",
+                "錯誤",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+
+    def _run_proc_end_task(self, pid: int, name: str) -> None:
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except psutil.TimeoutExpired:
+                pass
+            self.wake_event.set()
+        except psutil.NoSuchProcess:
+            wx.MessageBox(f"程序 {name} (PID: {pid}) 已經結束。", "結束工作", wx.OK | wx.ICON_INFORMATION, self)
+        except psutil.AccessDenied:
+            wx.MessageBox(
+                f"權限不足，無法結束程序 {name} (PID: {pid})。\n若為系統或受保護程序，請改以系統管理員權限執行。",
+                "權限不足",
+                wx.OK | wx.ICON_WARNING,
+                self,
+            )
+        except Exception as exc:
+            wx.MessageBox(f"結束程序 {name} (PID: {pid}) 失敗：{exc}", "錯誤", wx.OK | wx.ICON_ERROR, self)
+
+    def _run_proc_end_tree(self, pid: int, name: str) -> None:
+        try:
+            root_proc = psutil.Process(pid)
+        except psutil.NoSuchProcess:
+            wx.MessageBox(
+                f"程序 {name} (PID: {pid}) 已經結束。", "結束處理程序樹狀目錄", wx.OK | wx.ICON_INFORMATION, self
+            )
+            return
+        except psutil.AccessDenied:
+            wx.MessageBox(
+                f"權限不足，無法存取處理程序樹狀目錄 {name} (PID: {pid})。",
+                "權限不足",
+                wx.OK | wx.ICON_WARNING,
+                self,
+            )
+            return
+
+        terminated_count = 0
+        denied_pids: list[int] = []
+        errors: list[str] = []
+
+        try:
+            children = root_proc.children(recursive=True)
+        except Exception:
+            children = []
+
+        # 由最深層子進程往回終止，再終止根程序
+        for child in reversed(children):
+            try:
+                child.terminate()
+                terminated_count += 1
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                denied_pids.append(child.pid)
+            except Exception as exc:
+                errors.append(f"PID {child.pid}: {exc}")
+
+        try:
+            root_proc.terminate()
+            terminated_count += 1
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            denied_pids.append(root_proc.pid)
+        except Exception as exc:
+            errors.append(f"PID {root_proc.pid}: {exc}")
+
+        self.wake_event.set()
+
+        if denied_pids or errors:
+            msg_lines = [f"已嘗試終止 {terminated_count} 個處理程序。"]
+            if denied_pids:
+                msg_lines.append(f"權限不足無法結束的 PID：{', '.join(str(p) for p in denied_pids)}")
+            if errors:
+                msg_lines.extend(errors[:5])
+            wx.MessageBox("\n".join(msg_lines), "結束處理程序樹狀目錄", wx.OK | wx.ICON_WARNING, self)
+
+    def _run_proc_open_location(self, pid: int, name: str) -> None:
+        exe_path = self._get_existing_exe_path(pid)
+        if not exe_path:
+            wx.MessageBox(
+                f"無法取得程序 {name} (PID: {pid}) 的有效檔案路徑。", "開啟檔案位置", wx.OK | wx.ICON_INFORMATION, self
+            )
+            return
+        if not open_file_location_in_explorer(exe_path):
+            wx.MessageBox(f"無法開啟檔案位置：\n{exe_path}", "錯誤", wx.OK | wx.ICON_ERROR, self)
+
+    def _run_proc_properties(self, pid: int, name: str) -> None:
+        exe_path = self._get_existing_exe_path(pid)
+        if not exe_path:
+            wx.MessageBox(
+                f"無法取得程序 {name} (PID: {pid}) 的有效檔案路徑。", "內容", wx.OK | wx.ICON_INFORMATION, self
+            )
+            return
+        hwnd = int(self.GetHandle()) if self.GetHandle() else None
+        if not show_file_properties_dialog(exe_path, hwnd=hwnd):
+            wx.MessageBox(f"無法開啟檔案內容視窗：\n{exe_path}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
     def on_column_toggle(self, event: wx.Event) -> None:
         show_cpu = bool(self.cpu_cb.GetValue())
