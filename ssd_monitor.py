@@ -10,9 +10,12 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 APP_TITLE = "程序大量寫入監測工具"
-ACTIVE_HOLD_SECONDS = 30.0  # 保留最近 30 秒內有讀寫活動的程序與服務
+APP_WINDOW_WIDTH = 1180
+APP_WINDOW_HEIGHT = 680
+SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
+SASH_POSITION = 220  # 分割線位置
 
 
 def is_admin() -> bool:
@@ -165,6 +168,75 @@ def create_status_icon(is_alert: bool) -> wx.Icon:
     return create_fallback_status_icon(is_alert=is_alert)
 
 
+class NumericValidator(wx.Validator):
+    """限制 TextCtrl 僅能輸入純數字（可選允許小數點，並自動過濾貼上與輸入法組字）"""
+
+    def __init__(self, allow_decimal: bool = False, bell_on_invalid: bool = False) -> None:
+        super().__init__()
+        self.allow_decimal = allow_decimal
+        self.bell_on_invalid = bell_on_invalid
+        self.Bind(wx.EVT_CHAR, self.on_char)
+        self.Bind(wx.EVT_TEXT, self.on_text)
+
+    def Clone(self) -> "NumericValidator":
+        return NumericValidator(
+            allow_decimal=self.allow_decimal,
+            bell_on_invalid=self.bell_on_invalid,
+        )
+
+    def Validate(self, parent: wx.Window) -> bool:
+        return True
+
+    def TransferToWindow(self) -> bool:
+        return True
+
+    def TransferFromWindow(self) -> bool:
+        return True
+
+    def on_char(self, event: wx.KeyEvent) -> None:
+        key = event.GetKeyCode()
+        if key < wx.WXK_SPACE or key == wx.WXK_DELETE or key > 255:
+            event.Skip()
+            return
+        if event.ControlDown() or event.AltDown():
+            event.Skip()
+            return
+        ch = chr(key)
+        if ch.isdigit():
+            event.Skip()
+            return
+        if self.allow_decimal and ch == ".":
+            ctrl = self.GetWindow()
+            if isinstance(ctrl, wx.TextCtrl):
+                val = ctrl.GetValue()
+                sel_from, sel_to = ctrl.GetSelection()
+                remaining = val[:sel_from] + val[sel_to:]
+                if "." not in remaining:
+                    event.Skip()
+                    return
+        if self.bell_on_invalid:
+            wx.Bell()
+
+    def on_text(self, event: wx.CommandEvent) -> None:
+        ctrl = self.GetWindow()
+        if isinstance(ctrl, wx.TextCtrl):
+            raw = ctrl.GetValue()
+            cleaned_chars: list[str] = []
+            has_dot = False
+            for ch in raw:
+                if ch.isdigit():
+                    cleaned_chars.append(ch)
+                elif self.allow_decimal and ch == "." and not has_dot:
+                    cleaned_chars.append(ch)
+                    has_dot = True
+            cleaned = "".join(cleaned_chars)
+            if cleaned != raw:
+                pos = ctrl.GetInsertionPoint()
+                ctrl.ChangeValue(cleaned)
+                ctrl.SetInsertionPoint(min(pos, len(cleaned)))
+        event.Skip()
+
+
 class VirtualDataListCtrl(wx.ListCtrl):
     """通用高效能虛擬列表，支援動態增減欄位與超標列高亮"""
 
@@ -298,37 +370,34 @@ class ProcessWriteMonitorFrame(wx.Frame):
     tray_icon: SSDTrayIcon | None = None
 
     BASE_PROC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
-        ("程序名稱 (Name)", 320, wx.LIST_FORMAT_LEFT, "name"),
+        ("程序名稱", 280, wx.LIST_FORMAT_LEFT, "name"),
         ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid"),
         ("PPID", 60, wx.LIST_FORMAT_RIGHT, "ppid"),
-        ("狀態", 80, wx.LIST_FORMAT_LEFT, "status"),
-        ("使用者名稱", 200, wx.LIST_FORMAT_LEFT, "username"),
+        ("使用者名稱", 160, wx.LIST_FORMAT_LEFT, "username"),
         ("CPU", 60, wx.LIST_FORMAT_RIGHT, "cpu_str"),
-        ("記憶體", 90, wx.LIST_FORMAT_RIGHT, "mem_str"),
-        ("磁碟讀取", 90, wx.LIST_FORMAT_RIGHT, "read_str"),
-        ("磁碟寫入", 90, wx.LIST_FORMAT_RIGHT, "write_str"),
-        ("累積寫入", 90, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
+        ("記憶體", 80, wx.LIST_FORMAT_RIGHT, "mem_str"),
+        ("磁碟讀取", 80, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 80, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("累積寫入", 80, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
 
     BASE_SVC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
-        ("服務名稱 (Service)", 180, wx.LIST_FORMAT_LEFT, "svc_name"),
-        ("顯示名稱 (Display Name)", 260, wx.LIST_FORMAT_LEFT, "display_name"),
-        ("服務狀態", 80, wx.LIST_FORMAT_LEFT, "svc_status"),
+        ("服務名稱", 180, wx.LIST_FORMAT_LEFT, "svc_name"),
+        ("顯示名稱", 260, wx.LIST_FORMAT_LEFT, "display_name"),
         ("啟動類型", 80, wx.LIST_FORMAT_LEFT, "start_type"),
         ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid_str"),
         ("宿主程序", 160, wx.LIST_FORMAT_LEFT, "proc_name"),
         ("CPU", 60, wx.LIST_FORMAT_RIGHT, "cpu_str"),
-        ("記憶體", 90, wx.LIST_FORMAT_RIGHT, "mem_str"),
-        ("磁碟讀取", 90, wx.LIST_FORMAT_RIGHT, "read_str"),
-        ("磁碟寫入", 90, wx.LIST_FORMAT_RIGHT, "write_str"),
-        ("累積寫入", 90, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
+        ("記憶體", 80, wx.LIST_FORMAT_RIGHT, "mem_str"),
+        ("磁碟讀取", 80, wx.LIST_FORMAT_RIGHT, "read_str"),
+        ("磁碟寫入", 80, wx.LIST_FORMAT_RIGHT, "write_str"),
+        ("累積寫入", 80, wx.LIST_FORMAT_RIGHT, "cum_write_str"),
     ]
 
     PROC_KEY_SORT_INFO: dict[str, tuple[Any, bool]] = {
         "name": (lambda r: str(r["name"]).lower(), False),
         "pid": (lambda r: r["pid"], True),
         "ppid": (lambda r: r["ppid"], True),
-        "status": (lambda r: str(r["status"]), False),
         "username": (lambda r: str(r["username"]).lower(), False),
         "cpu_str": (lambda r: r["cpu"], True),
         "mem_str": (lambda r: r["mem"], True),
@@ -340,7 +409,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
     SVC_KEY_SORT_INFO: dict[str, tuple[Any, bool]] = {
         "svc_name": (lambda r: str(r["svc_name"]).lower(), False),
         "display_name": (lambda r: str(r["display_name"]).lower(), False),
-        "svc_status": (lambda r: str(r["svc_status"]).lower(), False),
         "start_type": (lambda r: str(r["start_type"]).lower(), False),
         "pid_str": (lambda r: r["pid"], True),
         "proc_name": (lambda r: str(r["proc_name"]).lower(), False),
@@ -353,7 +421,9 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def __init__(self) -> None:
         style = wx.DEFAULT_FRAME_STYLE | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX | wx.RESIZE_BORDER
-        super().__init__(None, title=f"{APP_TITLE} v{__version__}", size=(1420, 780), style=style)
+        super().__init__(
+            None, title=f"{APP_TITLE} v{__version__}", size=(APP_WINDOW_WIDTH, APP_WINDOW_HEIGHT), style=style
+        )
 
         self.admin_mode: bool = is_admin()
         self.frame_icon_normal = create_status_icon(is_alert=False)
@@ -384,6 +454,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.svc_sort_desc: bool = True
 
         self.poll_interval_ms: int = 1000
+        self.active_hold_seconds: int = 30
         self.is_exiting: bool = False
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
@@ -434,26 +505,41 @@ class ProcessWriteMonitorFrame(wx.Frame):
         top_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "監測設定與權限控制")
         row1 = wx.BoxSizer(wx.HORIZONTAL)
 
-        row1.Add(wx.StaticText(panel, label="寫入警報上限："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.threshold_input = wx.TextCtrl(panel, value="5", size=(75, -1))
+        row1.Add(wx.StaticText(panel, label="磁碟寫入警告閾值："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.threshold_input = wx.TextCtrl(
+            panel,
+            value="5",
+            size=(35, -1),
+            validator=NumericValidator(allow_decimal=False),
+        )
+        self.threshold_input.SetMaxLength(3)
         row1.Add(self.threshold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 
         self.unit_choice = wx.Choice(panel, choices=["KB/s", "MB/s"])
         self.unit_choice.SetSelection(1)
         row1.Add(self.unit_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        row1.Add(wx.StaticText(panel, label="週期 (ms)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.interval_spin = wx.SpinCtrl(
+        row1.Add(wx.StaticText(panel, label="偵測間隔 (ms)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.interval_input = wx.TextCtrl(
             panel,
             value="1000",
-            min=50,
-            max=3600000,
-            initial=1000,
-            size=(85, -1),
+            size=(50, -1),
+            validator=NumericValidator(allow_decimal=False),
         )
-        self.interval_spin.Bind(wx.EVT_SPINCTRL, self.on_interval_changed)
-        self.interval_spin.Bind(wx.EVT_TEXT, self.on_interval_changed)
-        row1.Add(self.interval_spin, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+        self.interval_input.SetMaxLength(5)
+        self.interval_input.Bind(wx.EVT_TEXT, self.on_interval_changed)
+        row1.Add(self.interval_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        row1.Add(wx.StaticText(panel, label="活動保留時長 (s)："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.hold_input = wx.TextCtrl(
+            panel,
+            value=str(self.active_hold_seconds),
+            size=(35, -1),
+            validator=NumericValidator(allow_decimal=False),
+        )
+        self.hold_input.SetMaxLength(3)
+        self.hold_input.Bind(wx.EVT_TEXT, self.on_hold_changed)
+        row1.Add(self.hold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
         row1.Add(wx.StaticText(panel, label="顯示欄位："), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self.cpu_cb = wx.CheckBox(panel, label="CPU")
@@ -492,13 +578,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
         main_sizer.Add(status_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
         self.splitter = wx.SplitterWindow(panel, style=wx.SP_LIVE_UPDATE | wx.SP_3DSASH)
-        self.splitter.SetMinimumPaneSize(130)
+        self.splitter.SetMinimumPaneSize(125)
 
         top_pane = wx.Panel(self.splitter)
         top_pane_sizer = wx.BoxSizer(wx.VERTICAL)
         self.proc_header_label = wx.StaticText(
             top_pane,
-            label=f"【一般程序 (Processes - 最近 {int(ACTIVE_HOLD_SECONDS)} 秒內活動)】",
+            label=f"【一般程序 (Processes - 最近 {self.active_hold_seconds} 秒內活動)】",
         )
         self.proc_header_label.SetFont(font)
         top_pane_sizer.Add(self.proc_header_label, 0, wx.BOTTOM, 4)
@@ -510,7 +596,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         bottom_pane_sizer = wx.BoxSizer(wx.VERTICAL)
         self.svc_header_label = wx.StaticText(
             bottom_pane,
-            label=f"【系統服務 (Windows Services - 最近 {int(ACTIVE_HOLD_SECONDS)} 秒內活動)】",
+            label=f"【系統服務 (Windows Services - 最近 {self.active_hold_seconds} 秒內活動)】",
         )
         self.svc_header_label.SetFont(font)
         bottom_pane_sizer.Add(self.svc_header_label, 0, wx.TOP | wx.BOTTOM, 4)
@@ -518,7 +604,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         bottom_pane_sizer.Add(self.svc_list, 1, wx.EXPAND)
         bottom_pane.SetSizer(bottom_pane_sizer)
 
-        self.splitter.SplitHorizontally(top_pane, bottom_pane, sashPosition=265)
+        self.splitter.SplitHorizontally(top_pane, bottom_pane, sashPosition=SASH_POSITION)
         main_sizer.Add(self.splitter, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
         detail_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "選取項目詳細資訊")
@@ -526,7 +612,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.detail_text = wx.TextCtrl(
             detail_parent,
             value="點選上方「一般程序」或下方「系統服務」任一列，即可查看詳細資訊。",
-            size=(-1, 126),
+            size=(-1, 95),
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP,
         )
         mono_font = wx.Font(
@@ -628,13 +714,29 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.prompt_and_relaunch_admin(force_prompt=False)
 
     def on_interval_changed(self, event: wx.Event) -> None:
+        raw = self.interval_input.GetValue().strip()
+        if not raw:
+            return
         try:
-            val = int(self.interval_spin.GetValue())
-            val = max(50, min(3600000, val))
+            val = int(raw)
+            val = max(100, min(99999, val))
             with self.lock:
                 self.poll_interval_ms = val
             self.wake_event.set()
-        except Exception:
+        except ValueError:
+            pass
+
+    def on_hold_changed(self, event: wx.Event) -> None:
+        raw = self.hold_input.GetValue().strip()
+        if not raw:
+            return
+        try:
+            val = int(raw)
+            val = max(1, min(999, val))
+            with self.lock:
+                self.active_hold_seconds = val
+            self.wake_event.set()
+        except ValueError:
             pass
 
     def _get_threshold_bytes_per_sec(self) -> float:
@@ -735,7 +837,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         {
                             "svc_name": str(info.get("name") or ""),
                             "display_name": str(info.get("display_name") or ""),
-                            "svc_status": str(info.get("status") or "unknown"),
                             "start_type": str(info.get("start_type") or ""),
                             "pid": pid,
                         }
@@ -749,25 +850,33 @@ class ProcessWriteMonitorFrame(wx.Frame):
     def _background_poll_loop(self) -> None:
         """背景執行緒依設定週期採集，並累計存活 PID 的寫入量"""
         num_cpus = psutil.cpu_count(logical=True) or 1
+        enable_perf_log = os.environ.get("SSD_MONITOR_PERF", "1") != "0"
 
         while not self.stop_event.is_set():
             loop_start = time.monotonic()
+            t0 = time.perf_counter()
             now = loop_start
 
             with self.lock:
                 interval_ms = self.poll_interval_ms
+                hold_seconds = self.active_hold_seconds
 
-            if (now - self._last_svc_scan_mono) >= 2.0 or not self._cached_services:
+            t_svc_start = time.perf_counter()
+            svc_scanned = False
+            if (now - self._last_svc_scan_mono) >= SVC_SCAN_INTERVAL_SECONDS or not self._cached_services:
                 self._cached_services = self._collect_windows_services()
                 self._last_svc_scan_mono = now
+                svc_scanned = True
             services = self._cached_services
             service_pids = {s["pid"] for s in services if s["pid"] > 0}
+            t_svc_end = time.perf_counter()
 
             with self.lock:
                 need_cpu = self.show_cpu
                 need_mem = self.show_mem
                 sel_pid = self.selected_pid
 
+            t_pids_start = time.perf_counter()
             current_pids = set(psutil.pids())
             with self.lock:
                 for dead_pid in [pid for pid in self.cum_write_map if pid not in current_pids]:
@@ -778,14 +887,27 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self.proc_cache.pop(dead_pid, None)
                 self.proc_meta_cache.pop(dead_pid, None)
                 self.open_files_cache.pop(dead_pid, None)
+            t_pids_end = time.perf_counter()
 
+            t_proc_start = time.perf_counter()
             proc_metrics_by_pid: dict[int, dict[str, Any]] = {}
             active_proc_rows: list[dict[str, Any]] = []
+            cum_write_updates: dict[int, float] = {}
+            idle_check_interval = 3.0
 
             for pid in current_pids:
                 if pid == 0 or self.stop_event.is_set():
                     continue
                 try:
+                    last_act = self.last_active_map.get(pid)
+                    is_recently_active = last_act is not None and (now - last_act) <= hold_seconds
+                    prev_entry = self.prev_io_map.get(pid)
+
+                    # 對長期無 I/O 活動的閒置 PID 降頻抽查 io_counters()，降低單輪迴圈開銷
+                    if not is_recently_active and prev_entry is not None:
+                        if (now - prev_entry[0]) < idle_check_interval:
+                            continue
+
                     proc = self.proc_cache.get(pid)
                     is_new_proc = False
                     if proc is None:
@@ -802,8 +924,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     read_bps = 0.0
                     write_bps = 0.0
                     write_delta = 0.0
-                    if pid in self.prev_io_map:
-                        prev_t, prev_r, prev_w = self.prev_io_map[pid]
+                    if prev_entry is not None:
+                        prev_t, prev_r, prev_w = prev_entry
                         dt = now - prev_t
                         if dt > 0.05:
                             read_bps = max(0.0, (read_bytes - prev_r) / dt)
@@ -812,17 +934,20 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
                     self.prev_io_map[pid] = (now, read_bytes, write_bytes)
 
-                    with self.lock:
-                        cum_write = self.cum_write_map.get(pid, 0.0) + write_delta
-                        self.cum_write_map[pid] = cum_write
+                    prev_cum = self.cum_write_map.get(pid, 0.0) + cum_write_updates.get(pid, 0.0)
+                    cum_write = prev_cum + write_delta
+                    if write_delta > 0.0 or pid not in self.cum_write_map:
+                        cum_write_updates[pid] = cum_write_updates.get(pid, 0.0) + write_delta
 
                     has_io_activity = read_bps > 0.0 or write_bps > 0.0
                     if has_io_activity:
                         self.last_active_map[pid] = now
 
                     last_act = self.last_active_map.get(pid)
-                    if last_act is None or (now - last_act) > ACTIVE_HOLD_SECONDS:
+                    if last_act is None or (now - last_act) > hold_seconds:
                         self.last_active_map.pop(pid, None)
+                        self.proc_meta_cache.pop(pid, None)
+                        self.open_files_cache.pop(pid, None)
                         continue
 
                     meta = self.proc_meta_cache.get(pid)
@@ -841,11 +966,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     else:
                         name, ppid, username = meta
 
-                    try:
-                        status = str(proc.status() or "running")
-                    except Exception:
-                        status = "running"
-
                     if need_cpu:
                         cpu_val = float(proc.cpu_percent(interval=None)) / num_cpus
                         cpu_str = f"{cpu_val:.1f}%"
@@ -853,7 +973,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         cpu_val = 0.0
                         cpu_str = "0.0%"
 
-                    if need_mem and (has_io_activity or is_new_proc):
+                    if need_mem and (has_io_activity or is_new_proc or pid not in self.proc_meta_cache):
                         mem_bytes = float(proc.memory_info().rss)
                         mem_str = format_size(mem_bytes)
                     elif need_mem and pid in self.proc_cache:
@@ -878,7 +998,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "name": name,
                         "pid": pid,
                         "ppid": ppid,
-                        "status": status,
                         "username": username,
                         "cpu": cpu_val,
                         "cpu_str": cpu_str,
@@ -904,6 +1023,15 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     self.last_active_map.pop(pid, None)
                     continue
 
+            with self.lock:
+                for up_pid, delta in cum_write_updates.items():
+                    if delta > 0.0:
+                        self.cum_write_map[up_pid] = self.cum_write_map.get(up_pid, 0.0) + delta
+                    elif up_pid not in self.cum_write_map:
+                        self.cum_write_map[up_pid] = 0.0
+            t_proc_end = time.perf_counter()
+
+            t_svc_rows_start = time.perf_counter()
             active_service_rows: list[dict[str, Any]] = []
             for svc in services:
                 spid = svc["pid"]
@@ -915,7 +1043,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     {
                         "svc_name": svc["svc_name"],
                         "display_name": svc["display_name"],
-                        "svc_status": svc["svc_status"],
                         "start_type": svc["start_type"],
                         "pid": spid,
                         "pid_str": str(spid),
@@ -934,13 +1061,32 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "alert": False,
                     }
                 )
+            t_svc_rows_end = time.perf_counter()
 
+            t_dispatch_start = time.perf_counter()
             if not self.stop_event.is_set():
                 wx.CallAfter(
                     self._apply_poll_results,
                     active_proc_rows,
                     active_service_rows,
                     interval_ms,
+                    hold_seconds,
+                )
+            t_dispatch_end = time.perf_counter()
+
+            if enable_perf_log:
+                svc_ms = (t_svc_end - t_svc_start) * 1000.0
+                pids_ms = (t_pids_end - t_pids_start) * 1000.0
+                proc_ms = (t_proc_end - t_proc_start) * 1000.0
+                svc_rows_ms = (t_svc_rows_end - t_svc_rows_start) * 1000.0
+                dispatch_ms = (t_dispatch_end - t_dispatch_start) * 1000.0
+                total_ms = (t_dispatch_end - t0) * 1000.0
+                svc_tag = " (scanned)" if svc_scanned else ""
+                print(
+                    f"[PERF] total={total_ms:.2f}ms | svc_scan{svc_tag}={svc_ms:.2f}ms | "
+                    f"pids_cleanup={pids_ms:.2f}ms | proc_loop({len(current_pids)})={proc_ms:.2f}ms | "
+                    f"svc_rows={svc_rows_ms:.2f}ms | callafter={dispatch_ms:.2f}ms",
+                    flush=True,
                 )
 
             elapsed = time.monotonic() - loop_start
@@ -953,6 +1099,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         proc_rows: list[dict[str, Any]],
         svc_rows: list[dict[str, Any]],
         interval_ms: int,
+        hold_seconds: int,
     ) -> None:
         if self.is_exiting:
             return
@@ -985,19 +1132,19 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.svc_list.set_rows(svc_rows)
         self._refresh_detail_panel()
 
-        hold_sec_int = int(ACTIVE_HOLD_SECONDS)
+        hold_str = str(hold_seconds)
         limit_str = "未啟用" if threshold_bps == float("inf") else format_rate(threshold_bps)
-        ui_sig = (len(proc_rows), len(svc_rows), interval_ms, limit_str, alert_count, any_alert)
+        ui_sig = (len(proc_rows), len(svc_rows), interval_ms, hold_str, limit_str, alert_count, any_alert)
         if ui_sig != self._last_ui_sig:
             self._last_ui_sig = ui_sig
             self.proc_header_label.SetLabel(
-                f"【一般程序 (Processes - 最近 {hold_sec_int} 秒內活動)】共 {len(proc_rows)} 個"
+                f"【一般程序 (Processes - 最近 {hold_str} 秒內活動)】共 {len(proc_rows)} 個"
             )
             self.svc_header_label.SetLabel(
-                f"【系統服務 (Windows Services - 最近 {hold_sec_int} 秒內活動)】共 {len(svc_rows)} 個"
+                f"【系統服務 (Windows Services - 最近 {hold_str} 秒內活動)】共 {len(svc_rows)} 個"
             )
             self.status_info_label.SetLabel(
-                f"週期：{interval_ms} ms | 寫入警報上限：{limit_str} | 寫入超標項目：{alert_count} 個"
+                f"偵測間隔：{interval_ms} ms | 磁碟寫入警告閾值：{limit_str} | 寫入超標項目：{alert_count} 個"
             )
 
         if any_alert:
@@ -1124,7 +1271,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             row = next((r for r in self.latest_proc_rows if r.get("pid") == self.selected_pid), None)
             if row is None:
                 self.detail_text.SetValue(
-                    f"[一般程序] PID {self.selected_pid} 目前已不在最近 {int(ACTIVE_HOLD_SECONDS)} 秒活躍清單中。"
+                    f"[一般程序] PID {self.selected_pid} 目前已不在最近 {self.active_hold_seconds} 秒活躍清單中。"
                 )
                 return
             pid = int(row["pid"])
@@ -1141,7 +1288,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             else:
                 child_summary = "子進程：0 個"
             text = (
-                f"類型：一般程序 (Process)    | 狀態：{row.get('status', '-')}    | 警報狀態：{alert_text}\n"
+                f"類型：一般程序 (Process)    | 警報狀態：{alert_text}\n"
                 f"名稱：{row.get('name', '-')}    | PID：{pid}    | 父處理程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{cum_display_str}\n"
@@ -1159,14 +1306,14 @@ class ProcessWriteMonitorFrame(wx.Frame):
             )
             if row is None:
                 self.detail_text.SetValue(
-                    f"[系統服務] {self.selected_svc_name} 目前已不在最近 {int(ACTIVE_HOLD_SECONDS)} 秒活躍清單中。"
+                    f"[系統服務] {self.selected_svc_name} 目前已不在最近 {self.active_hold_seconds} 秒活躍清單中。"
                 )
                 return
             pid = int(row["pid"])
             exe_path = self._get_exe_path_label(pid)
             alert_text = "超標警報" if row.get("alert") else "正常"
             text = (
-                f"類型：系統服務 (Service)    | 服務狀態：{row.get('svc_status', '-')}    | "
+                f"類型：系統服務 (Service)    | "
                 f"啟動類型：{row.get('start_type', '-')}    | 警報狀態：{alert_text}\n"
                 f"服務名稱：{row.get('svc_name', '-')}    | 顯示名稱：{row.get('display_name', '-')}    | "
                 f"PID：{pid}    | 宿主程序：{row.get('proc_name', '-')}\n"
