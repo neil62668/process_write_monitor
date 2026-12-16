@@ -2,7 +2,6 @@ import os
 import sys
 import time
 import ctypes
-import subprocess
 import threading
 from collections.abc import Sequence
 from typing import Any
@@ -11,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -95,13 +94,35 @@ def show_file_properties_dialog(file_path: str, hwnd: int | None = None) -> bool
 
 
 def open_file_location_in_explorer(file_path: str) -> bool:
-    """在 Windows 檔案總管開啟檔案所在目錄並選取該檔案"""
+    """使用 Win32 SHOpenFolderAndSelectItems 在檔案總管開啟所在目錄並精準選取檔案"""
     if not file_path or not os.path.exists(file_path):
         return False
     abs_path = os.path.abspath(file_path)
     try:
-        subprocess.Popen(["explorer.exe", f"/select,{abs_path}"])
-        return True
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+
+        ole32.CoInitialize(None)
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+
+        pidl = shell32.ILCreateFromPathW(abs_path)
+        if not pidl:
+            return False
+        try:
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            return hr == 0
+        finally:
+            shell32.ILFree(pidl)
     except Exception:
         try:
             folder = os.path.dirname(abs_path)
@@ -540,8 +561,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.selected_source: str | None = None
         self.selected_pid: int | None = None
         self.selected_svc_name: str | None = None
+        self.pinned_proc_pid: int | None = None
+        self.pinned_proc_row_idx: int | None = None
         self._context_target_pid: int | None = None
         self._context_target_name: str = ""
+        self._context_target_exe_path: str | None = None
         self._context_target_svc_name: str = ""
         self._context_target_svc_display: str = ""
         self._menu_popup_open: bool = False
@@ -549,9 +573,9 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.show_cpu: bool = False
         self.show_mem: bool = False
 
-        self.proc_sort_key: str = "cum_write_str"  # 預設依「累積寫入」由高到低排序
+        self.proc_sort_key: str = "cum_write_str"
         self.proc_sort_desc: bool = True
-        self.svc_sort_key: str = "cum_write_str"  # 預設依「累積寫入」由高到低排序
+        self.svc_sort_key: str = "cum_write_str"
         self.svc_sort_desc: bool = True
 
         self.poll_interval_ms: int = 1000
@@ -572,6 +596,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.proc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_proc_col_click)
         self.proc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_proc_selected)
         self.proc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_proc_context_menu)
+        self.proc_list.Bind(wx.EVT_KILL_FOCUS, self.on_proc_list_kill_focus)
         self.svc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_svc_col_click)
         self.svc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_svc_selected)
         self.svc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_svc_context_menu)
@@ -739,6 +764,46 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
         panel.SetSizer(main_sizer)
 
+    def _set_pinned_proc(self, pid: int | None, row_idx: int | None = None) -> None:
+        """設定目前因左/右鍵點選而固定位置與保留的一般程序 PID"""
+        resolved_idx: int | None = None
+        if pid is not None:
+            if row_idx is not None and 0 <= row_idx < len(self.proc_list.rows):
+                if self.proc_list.rows[row_idx].get("pid") == pid:
+                    resolved_idx = row_idx
+            if resolved_idx is None:
+                found_idx = next((i for i, r in enumerate(self.proc_list.rows) if r.get("pid") == pid), -1)
+                if found_idx >= 0:
+                    resolved_idx = found_idx
+        with self.lock:
+            changed = (self.pinned_proc_pid != pid) or (self.pinned_proc_row_idx != resolved_idx)
+            self.pinned_proc_pid = pid
+            self.pinned_proc_row_idx = resolved_idx
+        if changed:
+            self.wake_event.set()
+
+    def _clear_pinned_proc_if_unfocused(self) -> None:
+        """確認 proc_list 真的失去焦點後才解除固定與保留"""
+        if self.is_exiting or self._menu_popup_open:
+            return
+        focus_win = wx.Window.FindFocus()
+        if focus_win is self.proc_list:
+            return
+        if focus_win is not None and wx.GetTopLevelParent(focus_win) is self and self.proc_list.IsDescendant(focus_win):
+            return
+
+        with self.lock:
+            had_pin = (self.pinned_proc_pid is not None) or (self.pinned_proc_row_idx is not None)
+            self.pinned_proc_pid = None
+            self.pinned_proc_row_idx = None
+        if had_pin:
+            self.wake_event.set()
+
+    def on_proc_list_kill_focus(self, event: wx.FocusEvent) -> None:
+        """proc_list 失去焦點時，延後確認是否真的離開清單焦點"""
+        wx.CallAfter(self._clear_pinned_proc_if_unfocused)
+        event.Skip()
+
     def _build_proc_context_menu(self, pid: int, has_exe: bool) -> wx.Menu:
         menu = wx.Menu()
         menu.Append(self.ID_PROC_END_TASK, "結束工作")
@@ -770,11 +835,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if not isinstance(pid_val, int):
             return
 
-        self.handle_proc_selected(pid_val)
+        self.handle_proc_selected(pid_val, row_idx=row_idx)
         self._context_target_pid = pid_val
         self._context_target_name = str(row.get("name", f"PID {pid_val}"))
 
         exe_path = self._get_existing_exe_path(pid_val)
+        self._context_target_exe_path = exe_path
         menu = self._build_proc_context_menu(pid_val, has_exe=bool(exe_path))
 
         self._menu_popup_open = True
@@ -790,6 +856,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.proc_list.Refresh()
             self.proc_list.Update()
             wx.YieldIfNeeded()
+            if not self.is_exiting and self.IsShownOnScreen():
+                self.proc_list.SetFocus()
 
     def _popup_svc_context_menu_for_row(self, row_idx: int, screen_pos: wx.Point | None = None) -> None:
         if self._menu_popup_open:
@@ -809,6 +877,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.selected_source = "svc"
         self.selected_svc_name = svc_name
         self.selected_pid = int(row.get("pid", 0))
+        self._set_pinned_proc(None)
         self._refresh_detail_panel()
 
         self._context_target_svc_name = svc_name
@@ -1117,7 +1186,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
         except Exception:
             children = []
 
-        # 由最深層子進程往回終止，再終止根程序
         for child in reversed(children):
             try:
                 child.terminate()
@@ -1150,8 +1218,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             wx.MessageBox("\n".join(msg_lines), "結束處理程序樹狀目錄", wx.OK | wx.ICON_WARNING, self)
 
     def _run_proc_open_location(self, pid: int, name: str) -> None:
-        exe_path = self._get_existing_exe_path(pid)
-        if not exe_path:
+        exe_path = self._context_target_exe_path or self._get_existing_exe_path(pid)
+        if not exe_path or not os.path.isfile(exe_path):
             wx.MessageBox(
                 f"無法取得程序 {name} (PID: {pid}) 的有效檔案路徑。", "開啟檔案位置", wx.OK | wx.ICON_INFORMATION, self
             )
@@ -1160,8 +1228,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             wx.MessageBox(f"無法開啟檔案位置：\n{exe_path}", "錯誤", wx.OK | wx.ICON_ERROR, self)
 
     def _run_proc_properties(self, pid: int, name: str) -> None:
-        exe_path = self._get_existing_exe_path(pid)
-        if not exe_path:
+        exe_path = self._context_target_exe_path or self._get_existing_exe_path(pid)
+        if not exe_path or not os.path.isfile(exe_path):
             wx.MessageBox(
                 f"無法取得程序 {name} (PID: {pid}) 的有效檔案路徑。", "內容", wx.OK | wx.ICON_INFORMATION, self
             )
@@ -1200,11 +1268,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if proc_rows:
             sorted_proc = self._sort_process_rows(proc_rows, p_key, p_desc)
             self.proc_list.set_rows(sorted_proc)
+            self._sync_proc_selection(sorted_proc)
 
         self.svc_list.set_columns(svc_cols)
         if svc_rows:
             svc_rows.sort(key=self._get_svc_sort_key(s_key), reverse=s_desc)
             self.svc_list.set_rows(svc_rows)
+            self._sync_svc_selection(svc_rows)
 
         self.wake_event.set()
 
@@ -1315,8 +1385,23 @@ class ProcessWriteMonitorFrame(wx.Frame):
             sort_desc = self.proc_sort_desc
 
         if rows:
-            rows.sort(key=self._get_proc_sort_key(sort_key), reverse=sort_desc)
-            self.proc_list.set_rows(rows)
+            with self.lock:
+                pin_pid = self.pinned_proc_pid
+                pin_idx = self.pinned_proc_row_idx
+            sorted_rows = self._sort_process_rows(
+                rows,
+                sort_key,
+                sort_desc,
+                pinned_pid=pin_pid,
+                pinned_row_idx=pin_idx,
+            )
+            if pin_pid is not None:
+                actual_idx = next((i for i, r in enumerate(sorted_rows) if r.get("pid") == pin_pid), -1)
+                with self.lock:
+                    if self.pinned_proc_pid == pin_pid and actual_idx >= 0:
+                        self.pinned_proc_row_idx = actual_idx
+            self.proc_list.set_rows(sorted_rows)
+            self._sync_proc_selection(sorted_rows)
 
     def on_svc_col_click(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
@@ -1339,6 +1424,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if rows:
             rows.sort(key=self._get_svc_sort_key(sort_key), reverse=sort_desc)
             self.svc_list.set_rows(rows)
+            self._sync_svc_selection(rows)
 
     @classmethod
     def _get_proc_sort_key(cls, col_key: str):
@@ -1353,10 +1439,24 @@ class ProcessWriteMonitorFrame(wx.Frame):
         proc_rows: list[dict[str, Any]],
         sort_key: str,
         sort_desc: bool,
+        pinned_pid: int | None = None,
+        pinned_row_idx: int | None = None,
     ) -> list[dict[str, Any]]:
-        """依指定欄位對一般程序清單進行排序"""
+        """依指定欄位對一般程序清單進行排序；若有固定目標程序，則盡量維持其原列位不隨數值跳動"""
         sort_fn = cls._get_proc_sort_key(sort_key)
-        return sorted(proc_rows, key=sort_fn, reverse=sort_desc)
+        sorted_rows = sorted(proc_rows, key=sort_fn, reverse=sort_desc)
+        if pinned_pid is None or not sorted_rows:
+            return sorted_rows
+
+        cur_idx = next((i for i, r in enumerate(sorted_rows) if r.get("pid") == pinned_pid), -1)
+        if cur_idx < 0:
+            return sorted_rows
+
+        pinned_row = sorted_rows.pop(cur_idx)
+        target_idx = pinned_row_idx if pinned_row_idx is not None else cur_idx
+        target_idx = max(0, min(target_idx, len(sorted_rows)))
+        sorted_rows.insert(target_idx, pinned_row)
+        return sorted_rows
 
     @classmethod
     def _get_svc_sort_key(cls, col_key: str):
@@ -1417,12 +1517,16 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 need_cpu = self.show_cpu
                 need_mem = self.show_mem
                 sel_pid = self.selected_pid
+                pinned_pid = self.pinned_proc_pid
 
             t_pids_start = time.perf_counter()
             current_pids = set(psutil.pids())
             with self.lock:
                 for dead_pid in [pid for pid in self.cum_write_map if pid not in current_pids]:
                     self.cum_write_map.pop(dead_pid, None)
+                if self.pinned_proc_pid is not None and self.pinned_proc_pid not in current_pids:
+                    self.pinned_proc_pid = None
+                    pinned_pid = None
             for dead_pid in [pid for pid in self.prev_io_map if pid not in current_pids]:
                 self.prev_io_map.pop(dead_pid, None)
                 self.last_active_map.pop(dead_pid, None)
@@ -1441,12 +1545,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 if pid == 0 or self.stop_event.is_set():
                     continue
                 try:
+                    is_pinned = pinned_pid is not None and pid == pinned_pid
                     last_act = self.last_active_map.get(pid)
                     is_recently_active = last_act is not None and (now - last_act) <= hold_seconds
                     prev_entry = self.prev_io_map.get(pid)
 
-                    # 對長期無 I/O 活動的閒置 PID 降頻抽查 io_counters()，降低單輪迴圈開銷
-                    if not is_recently_active and prev_entry is not None:
+                    if not is_recently_active and not is_pinned and prev_entry is not None:
                         if (now - prev_entry[0]) < idle_check_interval:
                             continue
 
@@ -1484,9 +1588,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     has_io_activity = read_bps > 0.0 or write_bps > 0.0
                     if has_io_activity:
                         self.last_active_map[pid] = now
+                    elif is_pinned and pid not in self.last_active_map:
+                        self.last_active_map[pid] = now
 
                     last_act = self.last_active_map.get(pid)
-                    if last_act is None or (now - last_act) > hold_seconds:
+                    if not is_pinned and (last_act is None or (now - last_act) > hold_seconds):
                         self.last_active_map.pop(pid, None)
                         self.proc_meta_cache.pop(pid, None)
                         self.open_files_cache.pop(pid, None)
@@ -1636,6 +1742,34 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.wake_event.clear()
             self.wake_event.wait(sleep_time)
 
+    def _sync_proc_selection(self, sorted_proc: list[dict[str, Any]]) -> None:
+        """在列表重排或刷新後，維持藍底選取列與 selected_pid 一致"""
+        if self.selected_source != "proc" or self.selected_pid is None:
+            return
+        new_idx = next((i for i, r in enumerate(sorted_proc) if r.get("pid") == self.selected_pid), -1)
+        cur_idx = self.proc_list.GetFirstSelected()
+        if new_idx >= 0 and new_idx != cur_idx:
+            if cur_idx >= 0:
+                self.proc_list.Select(cur_idx, on=0)
+            self.proc_list.Select(new_idx, on=1)
+            self.proc_list.Focus(new_idx)
+        elif new_idx < 0 and cur_idx >= 0:
+            self.proc_list.Select(cur_idx, on=0)
+
+    def _sync_svc_selection(self, svc_rows: list[dict[str, Any]]) -> None:
+        """在服務列表重排或刷新後，維持藍底選取列與 selected_svc_name 一致"""
+        if self.selected_source != "svc" or not self.selected_svc_name:
+            return
+        new_idx = next((i for i, r in enumerate(svc_rows) if r.get("svc_name") == self.selected_svc_name), -1)
+        cur_idx = self.svc_list.GetFirstSelected()
+        if new_idx >= 0 and new_idx != cur_idx:
+            if cur_idx >= 0:
+                self.svc_list.Select(cur_idx, on=0)
+            self.svc_list.Select(new_idx, on=1)
+            self.svc_list.Focus(new_idx)
+        elif new_idx < 0 and cur_idx >= 0:
+            self.svc_list.Select(cur_idx, on=0)
+
     def _apply_poll_results(
         self,
         proc_rows: list[dict[str, Any]],
@@ -1643,7 +1777,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         interval_ms: int,
         hold_seconds: int,
     ) -> None:
-        if self.is_exiting:
+        if self.is_exiting or self._menu_popup_open:
             return
 
         threshold_bps = self._get_threshold_bytes_per_sec()
@@ -1664,14 +1798,28 @@ class ProcessWriteMonitorFrame(wx.Frame):
         with self.lock:
             p_key, p_desc = self.proc_sort_key, self.proc_sort_desc
             s_key, s_desc = self.svc_sort_key, self.svc_sort_desc
+            pin_pid, pin_idx = self.pinned_proc_pid, self.pinned_proc_row_idx
             self.latest_proc_rows = [dict(r) for r in proc_rows]
 
-        sorted_proc = self._sort_process_rows(proc_rows, p_key, p_desc)
+        sorted_proc = self._sort_process_rows(
+            proc_rows,
+            p_key,
+            p_desc,
+            pinned_pid=pin_pid,
+            pinned_row_idx=pin_idx,
+        )
+        if pin_pid is not None:
+            actual_idx = next((i for i, r in enumerate(sorted_proc) if r.get("pid") == pin_pid), -1)
+            with self.lock:
+                if self.pinned_proc_pid == pin_pid:
+                    self.pinned_proc_row_idx = actual_idx if actual_idx >= 0 else None
         svc_rows.sort(key=self._get_svc_sort_key(s_key), reverse=s_desc)
         self.latest_svc_rows = [dict(r) for r in svc_rows]
 
         self.proc_list.set_rows(sorted_proc)
+        self._sync_proc_selection(sorted_proc)
         self.svc_list.set_rows(svc_rows)
+        self._sync_svc_selection(svc_rows)
         self._refresh_detail_panel()
 
         hold_str = str(hold_seconds)
@@ -1751,7 +1899,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def _get_parent_process_label(self, ppid: int) -> str:
         if ppid <= 0:
-            return f"0 (無/系統)"
+            return "0 (無/系統)"
         for r in self.latest_proc_rows:
             if r.get("pid") == ppid:
                 return f"{r.get('name', '未知')} ({ppid})"
@@ -1869,11 +2017,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
         self.detail_text.SetValue("點選上方「一般程序」或下方「系統服務」任一列，即可查看詳細資訊。")
 
-    def handle_proc_selected(self, pid: int | None) -> None:
+    def handle_proc_selected(self, pid: int | None, row_idx: int | None = None) -> None:
         if pid is not None:
             self.selected_source = "proc"
             self.selected_pid = pid
             self.selected_svc_name = None
+            self._set_pinned_proc(pid, row_idx=row_idx)
             self._refresh_detail_panel()
 
     def on_proc_selected(self, event: wx.ListEvent) -> None:
@@ -1882,7 +2031,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             row = self.proc_list.rows[idx]
             pid_val = row.get("pid")
             if isinstance(pid_val, int):
-                self.handle_proc_selected(pid_val)
+                self.handle_proc_selected(pid_val, row_idx=idx)
 
     def on_svc_selected(self, event: wx.ListEvent) -> None:
         idx = event.GetIndex()
@@ -1891,6 +2040,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.selected_source = "svc"
             self.selected_svc_name = str(row.get("svc_name", ""))
             self.selected_pid = int(row.get("pid", 0))
+            self._set_pinned_proc(None)
             self._refresh_detail_panel()
 
     def on_minimize(self, event: wx.IconizeEvent) -> None:
