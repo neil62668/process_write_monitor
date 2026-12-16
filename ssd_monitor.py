@@ -10,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.5"
+__version__ = "1.2.4"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -380,25 +380,6 @@ class VirtualDataListCtrl(wx.ListCtrl):
         return None
 
 
-class ProcessListCtrl(VirtualDataListCtrl):
-    """一般程序虛擬清單：支援欄位點擊排序、選取連動與超標列高亮"""
-
-    def __init__(
-        self,
-        parent: wx.Window,
-        columns: Sequence[tuple[str, int, wx.ListColumnFormat, str]],
-    ) -> None:
-        super().__init__(parent, columns)
-
-    def get_selected_pid(self) -> int | None:
-        idx = self.GetFirstSelected()
-        if 0 <= idx < len(self.rows):
-            pid_val = self.rows[idx].get("pid")
-            if isinstance(pid_val, int):
-                return pid_val
-        return None
-
-
 class SSDTrayIcon(wx.adv.TaskBarIcon):
     """右下角系統匣圖示"""
 
@@ -592,11 +573,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self._update_title_and_admin_ui()
 
         self.Bind(wx.EVT_ICONIZE, self.on_minimize)
-        self.Bind(wx.EVT_CLOSE, self.on_close)
+        self.Bind(wx.EVT_CLOSE, lambda event: self.force_close())
         self.proc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_proc_col_click)
         self.proc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_proc_selected)
         self.proc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_proc_context_menu)
-        self.proc_list.Bind(wx.EVT_KILL_FOCUS, self.on_proc_list_kill_focus)
+        self.proc_list.Bind(wx.EVT_KILL_FOCUS, self._on_proc_list_kill_focus)
         self.svc_list.Bind(wx.EVT_LIST_COL_CLICK, self.on_svc_col_click)
         self.svc_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_svc_selected)
         self.svc_list.Bind(wx.EVT_CONTEXT_MENU, self.on_svc_context_menu)
@@ -693,7 +674,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         row1.Add(self.reset_cum_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
         self.admin_btn = wx.Button(panel, label="使用管理員權限重啟工具")
-        self.admin_btn.Bind(wx.EVT_BUTTON, self.on_admin_btn_click)
+        self.admin_btn.Bind(wx.EVT_BUTTON, lambda event: self.prompt_and_relaunch_admin(force_prompt=False))
         row1.Add(self.admin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
 
         top_box.Add(row1, 0, wx.ALL | wx.EXPAND, 8)
@@ -724,7 +705,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         )
         self.proc_header_label.SetFont(font)
         top_pane_sizer.Add(self.proc_header_label, 0, wx.BOTTOM, 4)
-        self.proc_list = ProcessListCtrl(top_pane, self._get_current_proc_columns())
+        self.proc_list = VirtualDataListCtrl(top_pane, self._get_current_proc_columns())
         top_pane_sizer.Add(self.proc_list, 1, wx.EXPAND)
         top_pane.SetSizer(top_pane_sizer)
 
@@ -799,7 +780,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if had_pin:
             self.wake_event.set()
 
-    def on_proc_list_kill_focus(self, event: wx.FocusEvent) -> None:
+    def _on_proc_list_kill_focus(self, event: wx.FocusEvent) -> None:
         """proc_list 失去焦點時，延後確認是否真的離開清單焦點"""
         wx.CallAfter(self._clear_pinned_proc_if_unfocused)
         event.Skip()
@@ -953,35 +934,28 @@ class ProcessWriteMonitorFrame(wx.Frame):
             display_name = str(row.get("display_name", "")).strip() if row else ""
         return svc_name, (display_name or svc_name)
 
-    def on_proc_end_task(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_proc_info()
+    def _dispatch_target_action(self, target_getter, runner) -> None:
+        target = target_getter()
         if target is not None:
-            wx.CallAfter(self._run_proc_end_task, target[0], target[1])
+            wx.CallAfter(runner, target[0], target[1])
+
+    def on_proc_end_task(self, event: wx.CommandEvent) -> None:
+        self._dispatch_target_action(self._get_target_proc_info, self._run_proc_end_task)
 
     def on_proc_end_tree(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_proc_info()
-        if target is not None:
-            wx.CallAfter(self._run_proc_end_tree, target[0], target[1])
+        self._dispatch_target_action(self._get_target_proc_info, self._run_proc_end_tree)
 
     def on_proc_open_location(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_proc_info()
-        if target is not None:
-            wx.CallAfter(self._run_proc_open_location, target[0], target[1])
+        self._dispatch_target_action(self._get_target_proc_info, self._run_proc_open_location)
 
     def on_proc_properties(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_proc_info()
-        if target is not None:
-            wx.CallAfter(self._run_proc_properties, target[0], target[1])
+        self._dispatch_target_action(self._get_target_proc_info, self._run_proc_properties)
 
     def on_svc_stop(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_svc_info()
-        if target is not None:
-            wx.CallAfter(self._run_svc_stop, target[0], target[1])
+        self._dispatch_target_action(self._get_target_svc_info, self._run_svc_stop)
 
     def on_svc_restart(self, event: wx.CommandEvent) -> None:
-        target = self._get_target_svc_info()
-        if target is not None:
-            wx.CallAfter(self._run_svc_restart, target[0], target[1])
+        self._dispatch_target_action(self._get_target_svc_info, self._run_svc_restart)
 
     def _trigger_immediate_svc_refresh(self) -> None:
         with self.lock:
@@ -1322,9 +1296,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self,
             )
 
-    def on_admin_btn_click(self, event: wx.Event) -> None:
-        self.prompt_and_relaunch_admin(force_prompt=False)
-
     def on_interval_changed(self, event: wx.Event) -> None:
         raw = self.interval_input.GetValue().strip()
         if not raw:
@@ -1427,13 +1398,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self._sync_svc_selection(rows)
 
     @classmethod
-    def _get_proc_sort_key(cls, col_key: str):
-        info = cls.PROC_KEY_SORT_INFO.get(col_key)
-        if info is not None:
-            return info[0]
-        return cls.PROC_KEY_SORT_INFO["cum_write_str"][0]
-
-    @classmethod
     def _sort_process_rows(
         cls,
         proc_rows: list[dict[str, Any]],
@@ -1443,7 +1407,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
         pinned_row_idx: int | None = None,
     ) -> list[dict[str, Any]]:
         """依指定欄位對一般程序清單進行排序；若有固定目標程序，則盡量維持其原列位不隨數值跳動"""
-        sort_fn = cls._get_proc_sort_key(sort_key)
+        sort_info = cls.PROC_KEY_SORT_INFO.get(sort_key)
+        sort_fn = sort_info[0] if sort_info is not None else cls.PROC_KEY_SORT_INFO["cum_write_str"][0]
         sorted_rows = sorted(proc_rows, key=sort_fn, reverse=sort_desc)
         if pinned_pid is None or not sorted_rows:
             return sorted_rows
@@ -2054,9 +2019,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if self.IsIconized():
             self.Iconize(False)
         self.Raise()
-
-    def on_close(self, event: wx.CloseEvent) -> None:
-        self.force_close()
 
     def force_close(self) -> None:
         self.is_exiting = True
