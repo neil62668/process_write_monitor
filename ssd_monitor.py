@@ -10,13 +10,13 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.6"
+__version__ = "1.2.7"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
 SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
 SASH_POSITION = 200  # 分割線位置
-DETAIL_PANE_HEIGHT = 100  # 詳細資訊面板高度
+DETAIL_PANE_HEIGHT = 107  # 詳細資訊面板高度
 PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
 
 THEME_MODES = [
@@ -28,6 +28,8 @@ THEME_MODES = [
     "Catppuccin Frappe",
     "Catppuccin Macchiato",
     "Catppuccin Mocha",
+    "Nord Snow Storm",
+    "Nord Polar Night",
 ]
 
 THEME_PALETTES: dict[str, dict[str, Any]] = {
@@ -171,6 +173,42 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "ok_fg": (30, 30, 46),
         "warn_bg": (243, 139, 168),
         "warn_fg": (30, 30, 46),
+        "dark_titlebar": True,
+    },
+    "nord_snow_storm": {
+        # Snow Storm 背景/面板 (#eceff4, #e5e9f0, #d8dee9) + Frost (#5e81ac) / Aurora (#bf616a, #a3be8c)
+        "window_bg": (236, 239, 244),
+        "panel_bg": (229, 233, 240),
+        "text_fg": (46, 52, 64),
+        "muted_fg": (76, 86, 106),
+        "input_bg": (236, 239, 244),
+        "input_fg": (94, 129, 172),
+        "list_bg": (216, 222, 233),
+        "list_fg": (46, 52, 64),
+        "alert_bg": (229, 233, 240),
+        "alert_fg": (191, 97, 106),
+        "ok_bg": (163, 190, 140),
+        "ok_fg": (46, 52, 64),
+        "warn_bg": (191, 97, 106),
+        "warn_fg": (236, 239, 244),
+        "dark_titlebar": False,
+    },
+    "nord_polar_night": {
+        # Polar Night 背景/面板 (#2e3440, #3b4252, #434c5e, #4c566a) + Frost (#88c0d0) / Aurora (#bf616a, #d08770, #a3be8c)
+        "window_bg": (46, 52, 64),
+        "panel_bg": (59, 66, 82),
+        "text_fg": (236, 239, 244),
+        "muted_fg": (216, 222, 233),
+        "input_bg": (67, 76, 94),
+        "input_fg": (136, 192, 208),
+        "list_bg": (46, 52, 64),
+        "list_fg": (236, 239, 244),
+        "alert_bg": (76, 86, 106),
+        "alert_fg": (208, 135, 112),
+        "ok_bg": (163, 190, 140),
+        "ok_fg": (46, 52, 64),
+        "warn_bg": (191, 97, 106),
+        "warn_fg": (236, 239, 244),
         "dark_titlebar": True,
     },
 }
@@ -1530,6 +1568,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
             return "catppuccin_macchiato"
         if self.theme_mode == "Catppuccin Mocha":
             return "catppuccin_mocha"
+        if self.theme_mode == "Nord Snow Storm":
+            return "nord_snow_storm"
+        if self.theme_mode == "Nord Polar Night":
+            return "nord_polar_night"
         return "light"
 
     def on_theme_changed(self, event: wx.Event) -> None:
