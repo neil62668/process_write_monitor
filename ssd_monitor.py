@@ -10,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.2.7"
+__version__ = "1.3.2"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -374,7 +374,10 @@ def format_size(num_bytes: float) -> str:
     return f"{num_bytes:.0f} B"
 
 
-OPEN_FILES_CACHE_TTL_SECONDS = 3.0
+OPEN_FILES_CACHE_TTL_SECONDS = 10.0
+HOT_ACTIVE_SECONDS = 2.0  # 最近幾秒內有 I/O 活動或寫入視為高頻（每輪檢查）
+MEDIUM_ACTIVE_CHECK_INTERVAL = 0.3  # 中頻檢查間隔下限（秒）
+MAX_MEDIUM_ACTIVE_CHECK_INTERVAL = 3.0  # 中頻檢查間隔上限（秒）
 
 
 def get_process_open_files_summary(
@@ -760,6 +763,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.proc_cache: dict[int, psutil.Process] = {}
         self.proc_meta_cache: dict[int, tuple[str, int, str]] = {}
         self.open_files_cache: dict[int, tuple[float, str]] = {}
+        self.last_io_poll_map: dict[int, float] = {}
+        self.last_write_bps_map: dict[int, float] = {}
+        self.last_write_time_map: dict[int, float] = {}
+        self._last_known_proc_metrics: dict[int, dict[str, Any]] = {}
         self._cached_services: list[dict[str, Any]] = []
         self._last_svc_scan_mono: float = 0.0
         self._last_ui_sig: tuple[Any, ...] | None = None
@@ -1778,21 +1785,148 @@ class ProcessWriteMonitorFrame(wx.Frame):
             return info[0]
         return cls.SVC_KEY_SORT_INFO["cum_write_str"][0]
 
+    SC_MANAGER_ENUMERATE_SERVICE = 0x0004
+    SERVICE_WIN32 = 0x0030
+    SERVICE_ACTIVE = 0x0001
+    SC_ENUM_PROCESS_INFO = 0
+
+    class _ENUM_SERVICE_STATUS_PROCESS(ctypes.Structure):
+        _fields_ = [
+            ("lpServiceName", ctypes.c_wchar_p),
+            ("lpDisplayName", ctypes.c_wchar_p),
+            ("dwServiceType", ctypes.c_ulong),
+            ("dwCurrentState", ctypes.c_ulong),
+            ("dwControlsAccepted", ctypes.c_ulong),
+            ("dwWin32ExitCode", ctypes.c_ulong),
+            ("dwServiceSpecificExitCode", ctypes.c_ulong),
+            ("dwCheckPoint", ctypes.c_ulong),
+            ("dwWaitHint", ctypes.c_ulong),
+            ("dwProcessId", ctypes.c_ulong),
+            ("dwServiceFlags", ctypes.c_ulong),
+        ]
+
+    def _query_service_start_type(self, svc_name: str) -> str:
+        """延後查詢單一服務的啟動類型（僅在選取該服務顯示詳細資訊時呼叫）"""
+        if not svc_name:
+            return ""
+        try:
+            return str(psutil.win_service_get(svc_name).start_type() or "")
+        except Exception:
+            return ""
+
+    def _enum_active_services_win32(self) -> list[dict[str, Any]] | None:
+        """透過 Win32 EnumServicesStatusExW 單次列舉所有執行中（PID > 0）服務"""
+        if sys.platform != "win32":
+            return None
+        try:
+            advapi32 = ctypes.windll.advapi32
+            advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+            advapi32.OpenSCManagerW.restype = ctypes.c_void_p
+            advapi32.EnumServicesStatusExW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.c_wchar_p,
+            ]
+            advapi32.EnumServicesStatusExW.restype = ctypes.c_int
+            advapi32.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+            advapi32.CloseServiceHandle.restype = ctypes.c_int
+
+            scm = advapi32.OpenSCManagerW(None, None, self.SC_MANAGER_ENUMERATE_SERVICE)
+            if not scm:
+                return None
+
+            try:
+                bytes_needed = ctypes.c_ulong(0)
+                services_returned = ctypes.c_ulong(0)
+                resume_handle = ctypes.c_ulong(0)
+
+                advapi32.EnumServicesStatusExW(
+                    scm,
+                    self.SC_ENUM_PROCESS_INFO,
+                    self.SERVICE_WIN32,
+                    self.SERVICE_ACTIVE,
+                    None,
+                    0,
+                    ctypes.byref(bytes_needed),
+                    ctypes.byref(services_returned),
+                    ctypes.byref(resume_handle),
+                    None,
+                )
+                if bytes_needed.value == 0:
+                    return []
+
+                buf = ctypes.create_string_buffer(bytes_needed.value)
+                resume_handle.value = 0
+                ok = advapi32.EnumServicesStatusExW(
+                    scm,
+                    self.SC_ENUM_PROCESS_INFO,
+                    self.SERVICE_WIN32,
+                    self.SERVICE_ACTIVE,
+                    buf,
+                    bytes_needed.value,
+                    ctypes.byref(bytes_needed),
+                    ctypes.byref(services_returned),
+                    ctypes.byref(resume_handle),
+                    None,
+                )
+                if not ok:
+                    return None
+
+                count = int(services_returned.value)
+                entries = ctypes.cast(buf, ctypes.POINTER(self._ENUM_SERVICE_STATUS_PROCESS))
+                results: list[dict[str, Any]] = []
+                for idx in range(count):
+                    item = entries[idx]
+                    pid = int(item.dwProcessId or 0)
+                    if pid <= 0:
+                        continue
+                    svc_name = str(item.lpServiceName or "")
+                    if not svc_name:
+                        continue
+                    display_name = str(item.lpDisplayName or "") or svc_name
+                    results.append(
+                        {
+                            "svc_name": svc_name,
+                            "display_name": display_name,
+                            "start_type": "",
+                            "pid": pid,
+                        }
+                    )
+                return results
+            finally:
+                advapi32.CloseServiceHandle(scm)
+        except Exception:
+            return None
+
     def _collect_windows_services(self) -> list[dict[str, Any]]:
-        """取得所有運行中（有 PID）的 Windows 服務清單"""
+        """優先以 Win32 EnumServicesStatusExW 單次列舉執行中服務，失敗時退回 psutil"""
+        win32_services = self._enum_active_services_win32()
+        if win32_services is not None:
+            return win32_services
+
         services: list[dict[str, Any]] = []
         try:
             for svc in psutil.win_service_iter():
                 try:
-                    info = svc.as_dict()
-                    pid = int(info.get("pid") or 0)
+                    if svc.status() != "running":
+                        continue
+                    pid = int(svc.pid() or 0)
                     if pid <= 0:
                         continue
+                    svc_name = str(svc.name() or "")
+                    display_name = str(svc.display_name() or "") or svc_name
                     services.append(
                         {
-                            "svc_name": str(info.get("name") or ""),
-                            "display_name": str(info.get("display_name") or ""),
-                            "start_type": str(info.get("start_type") or ""),
+                            "svc_name": svc_name,
+                            "display_name": display_name,
+                            "start_type": "",
                             "pid": pid,
                         }
                     )
@@ -1829,7 +1963,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
             with self.lock:
                 need_cpu = self.show_cpu
                 need_mem = self.show_mem
-                sel_pid = self.selected_pid
                 pinned_pid = self.pinned_proc_pid
 
             t_pids_start = time.perf_counter()
@@ -1846,13 +1979,22 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 self.proc_cache.pop(dead_pid, None)
                 self.proc_meta_cache.pop(dead_pid, None)
                 self.open_files_cache.pop(dead_pid, None)
+                self.last_io_poll_map.pop(dead_pid, None)
+                self.last_write_bps_map.pop(dead_pid, None)
+                self.last_write_time_map.pop(dead_pid, None)
+                self._last_known_proc_metrics.pop(dead_pid, None)
             t_pids_end = time.perf_counter()
 
             t_proc_start = time.perf_counter()
             proc_metrics_by_pid: dict[int, dict[str, Any]] = {}
             active_proc_rows: list[dict[str, Any]] = []
             cum_write_updates: dict[int, float] = {}
-            idle_check_interval = 3.0
+            checked_pids_count = 0
+            io_total_ms = 0.0
+            meta_total_ms = 0.0
+            cpu_total_ms = 0.0
+            mem_total_ms = 0.0
+            slow_pids: list[tuple[float, int, str, str]] = []
 
             for pid in current_pids:
                 if pid == 0 or self.stop_event.is_set():
@@ -1863,10 +2005,48 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     is_recently_active = last_act is not None and (now - last_act) <= hold_seconds
                     prev_entry = self.prev_io_map.get(pid)
 
-                    if not is_recently_active and not is_pinned and prev_entry is not None:
-                        if (now - prev_entry[0]) < idle_check_interval:
-                            continue
+                    last_io_poll = self.last_io_poll_map.get(pid)
+                    if not is_pinned and prev_entry is not None:
+                        if is_recently_active:
+                            is_hot = (
+                                last_act is not None and (now - last_act) <= HOT_ACTIVE_SECONDS
+                            ) or self.last_write_bps_map.get(pid, 0.0) > 0.0
+                            if not is_hot and last_io_poll is not None:
+                                med_interval = min(
+                                    MAX_MEDIUM_ACTIVE_CHECK_INTERVAL,
+                                    max(MEDIUM_ACTIVE_CHECK_INTERVAL, (interval_ms / 1000.0) * 3.0),
+                                )
+                                if (now - last_io_poll) < med_interval:
+                                    last_write_t = self.last_write_time_map.get(pid)
+                                    has_recent_write = last_write_t is not None and (now - last_write_t) <= hold_seconds
+                                    if pid not in service_pids and cum_write_updates.get(pid, 0.0) == 0.0:
+                                        cached_row = self._last_known_proc_metrics.get(pid)
+                                        if cached_row:
+                                            with self.lock:
+                                                lock_cum_w = self.cum_write_map.get(pid)
+                                            cur_cum_w = (
+                                                float(lock_cum_w)
+                                                if lock_cum_w is not None
+                                                else float(cached_row.get("cum_write") or 0.0)
+                                            )
+                                            if cur_cum_w > 0.0 and has_recent_write:
+                                                med_row = dict(cached_row)
+                                                med_row["read_bps"] = 0.0
+                                                med_row["read_str"] = format_rate(0.0)
+                                                med_row["write_bps"] = 0.0
+                                                med_row["write_str"] = format_rate(0.0)
+                                                med_row["cum_write"] = cur_cum_w
+                                                med_row["cum_write_str"] = format_size(cur_cum_w)
+                                                med_row["alert"] = False
+                                                active_proc_rows.append(med_row)
+                                    continue
+                        else:
+                            idle_check_interval = 2.5 + (pid % 15) * 0.25
+                            if (now - prev_entry[0]) < idle_check_interval:
+                                continue
 
+                    checked_pids_count += 1
+                    t_item_start = time.perf_counter()
                     proc = self.proc_cache.get(pid)
                     is_new_proc = False
                     if proc is None:
@@ -1876,7 +2056,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         self.proc_cache[pid] = proc
                         is_new_proc = True
 
+                    self.last_io_poll_map[pid] = now
+                    t_io_start = time.perf_counter()
                     io_counters = proc.io_counters()
+                    t_io_end = time.perf_counter()
+                    io_ms = (t_io_end - t_io_start) * 1000.0
+                    io_total_ms += io_ms
+
                     read_bytes = float(io_counters.read_bytes)
                     write_bytes = float(io_counters.write_bytes)
 
@@ -1892,27 +2078,40 @@ class ProcessWriteMonitorFrame(wx.Frame):
                             write_bps = write_delta / dt
 
                     self.prev_io_map[pid] = (now, read_bytes, write_bytes)
+                    self.last_write_bps_map[pid] = write_bps
 
-                    prev_cum = self.cum_write_map.get(pid, 0.0) + cum_write_updates.get(pid, 0.0)
+                    pending_delta = cum_write_updates.get(pid, 0.0)
+                    prev_cum = self.cum_write_map.get(pid, 0.0) + pending_delta
                     cum_write = prev_cum + write_delta
                     if write_delta > 0.0 or pid not in self.cum_write_map:
-                        cum_write_updates[pid] = cum_write_updates.get(pid, 0.0) + write_delta
+                        cum_write_updates[pid] = pending_delta + write_delta
 
                     has_io_activity = read_bps > 0.0 or write_bps > 0.0
+                    has_write_activity = write_delta > 0.0 or write_bps > 0.0
+                    if has_write_activity:
+                        self.last_write_time_map[pid] = now
                     if has_io_activity:
                         self.last_active_map[pid] = now
                     elif is_pinned and pid not in self.last_active_map:
                         self.last_active_map[pid] = now
 
-                    last_act = self.last_active_map.get(pid)
-                    if not is_pinned and (last_act is None or (now - last_act) > hold_seconds):
+                    last_write_t = self.last_write_time_map.get(pid)
+                    has_recent_write = last_write_t is not None and (now - last_write_t) <= hold_seconds
+
+                    if not is_pinned and not has_recent_write and (last_act is None or (now - last_act) > hold_seconds):
                         self.last_active_map.pop(pid, None)
                         self.proc_meta_cache.pop(pid, None)
                         self.open_files_cache.pop(pid, None)
+                        if enable_perf_log:
+                            item_ms = (time.perf_counter() - t_item_start) * 1000.0
+                            if item_ms >= 5.0:
+                                slow_pids.append((item_ms, pid, "idle_io", f"io={io_ms:.1f}ms"))
                         continue
 
                     meta = self.proc_meta_cache.get(pid)
+                    meta_ms = 0.0
                     if meta is None or is_new_proc:
+                        t_meta_start = time.perf_counter()
                         name = proc.name() or f"PID {pid}"
                         try:
                             ppid = int(proc.ppid())
@@ -1924,36 +2123,47 @@ class ProcessWriteMonitorFrame(wx.Frame):
                             username = "SYSTEM" if self.admin_mode else "受限/系統"
                         meta = (name, ppid, username)
                         self.proc_meta_cache[pid] = meta
+                        meta_ms = (time.perf_counter() - t_meta_start) * 1000.0
+                        meta_total_ms += meta_ms
                     else:
                         name, ppid, username = meta
 
+                    cpu_ms = 0.0
                     if need_cpu:
+                        t_cpu_start = time.perf_counter()
                         cpu_val = float(proc.cpu_percent(interval=None)) / num_cpus
                         cpu_str = f"{cpu_val:.1f}%"
+                        cpu_ms = (time.perf_counter() - t_cpu_start) * 1000.0
+                        cpu_total_ms += cpu_ms
                     else:
                         cpu_val = 0.0
                         cpu_str = "0.0%"
 
-                    if need_mem and (has_io_activity or is_new_proc or pid not in self.proc_meta_cache):
+                    mem_ms = 0.0
+                    if need_mem:
+                        t_mem_start = time.perf_counter()
                         mem_bytes = float(proc.memory_info().rss)
                         mem_str = format_size(mem_bytes)
-                    elif need_mem and pid in self.proc_cache:
-                        mem_bytes = float(proc.memory_info().rss)
-                        mem_str = format_size(mem_bytes)
+                        mem_ms = (time.perf_counter() - t_mem_start) * 1000.0
+                        mem_total_ms += mem_ms
                     else:
                         mem_bytes = 0.0
                         mem_str = "0 B"
 
-                    if sel_pid == pid:
-                        open_files_summary = get_process_open_files_summary(
-                            proc,
-                            cache=self.open_files_cache,
-                            now_mono=now,
-                            pid=pid,
-                        )
-                    else:
-                        cached_of = self.open_files_cache.get(pid)
-                        open_files_summary = cached_of[1] if cached_of is not None else "-"
+                    if enable_perf_log:
+                        item_ms = (time.perf_counter() - t_item_start) * 1000.0
+                        if item_ms >= 5.0:
+                            slow_pids.append(
+                                (
+                                    item_ms,
+                                    pid,
+                                    name,
+                                    f"io={io_ms:.1f}/meta={meta_ms:.1f}/cpu={cpu_ms:.1f}/mem={mem_ms:.1f}ms",
+                                )
+                            )
+
+                    cached_of = self.open_files_cache.get(pid)
+                    open_files_summary = cached_of[1] if cached_of is not None else "-"
 
                     entry: dict[str, Any] = {
                         "name": name,
@@ -1974,14 +2184,20 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "alert": False,
                     }
                     proc_metrics_by_pid[pid] = entry
+                    if cum_write > 0.0:
+                        self._last_known_proc_metrics[pid] = dict(entry)
 
-                    if pid not in service_pids and (cum_write > 0.0 or is_pinned):
+                    if pid not in service_pids and ((cum_write > 0.0 and has_recent_write) or is_pinned):
                         active_proc_rows.append(entry)
 
                 except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError, OSError):
                     self.proc_cache.pop(pid, None)
                     self.prev_io_map.pop(pid, None)
                     self.last_active_map.pop(pid, None)
+                    self.last_io_poll_map.pop(pid, None)
+                    self.last_write_bps_map.pop(pid, None)
+                    self.last_write_time_map.pop(pid, None)
+                    self._last_known_proc_metrics.pop(pid, None)
                     continue
 
             with self.lock:
@@ -1996,8 +2212,42 @@ class ProcessWriteMonitorFrame(wx.Frame):
             active_service_rows: list[dict[str, Any]] = []
             for svc in services:
                 spid = svc["pid"]
+                if spid not in current_pids:
+                    continue
                 metrics = proc_metrics_by_pid.get(spid)
-                if not metrics or float(metrics.get("cum_write", 0.0)) <= 0.0:
+                if metrics is not None:
+                    cum_w = float(metrics.get("cum_write", 0.0))
+                    if cum_w > 0.0:
+                        cached_m = dict(metrics)
+                        cached_m["cum_write"] = cum_w
+                        cached_m["cum_write_str"] = format_size(cum_w)
+                        self._last_known_proc_metrics[spid] = cached_m
+                    else:
+                        self._last_known_proc_metrics.pop(spid, None)
+                        continue
+                else:
+                    raw_cached_m: dict[str, Any] | None = self._last_known_proc_metrics.get(spid)
+                    if not raw_cached_m:
+                        continue
+                    with self.lock:
+                        lock_cum_w = self.cum_write_map.get(spid)
+                    cur_cum_w = (
+                        float(lock_cum_w) if lock_cum_w is not None else float(raw_cached_m.get("cum_write") or 0.0)
+                    )
+                    if cur_cum_w <= 0.0:
+                        self._last_known_proc_metrics.pop(spid, None)
+                        continue
+                    metrics = dict(raw_cached_m)
+                    metrics["write_bps"] = 0.0
+                    metrics["write_str"] = format_rate(0.0)
+                    metrics["read_bps"] = 0.0
+                    metrics["read_str"] = format_rate(0.0)
+                    metrics["cum_write"] = cur_cum_w
+                    metrics["cum_write_str"] = format_size(cur_cum_w)
+
+                last_write_t = self.last_write_time_map.get(spid)
+                has_recent_write = last_write_t is not None and (now - last_write_t) <= hold_seconds
+                if not has_recent_write:
                     continue
 
                 active_service_rows.append(
@@ -2013,11 +2263,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
                         "mem": metrics["mem"],
                         "mem_str": metrics["mem_str"],
                         "read_bps": metrics["read_bps"],
-                        "read_str": metrics["read_str"],
+                        "read_str": metrics.get("read_str") or format_rate(metrics["read_bps"]),
                         "write_bps": metrics["write_bps"],
-                        "write_str": metrics["write_str"],
+                        "write_str": metrics.get("write_str") or format_rate(metrics["write_bps"]),
                         "cum_write": metrics["cum_write"],
-                        "cum_write_str": metrics["cum_write_str"],
+                        "cum_write_str": metrics.get("cum_write_str") or format_size(metrics["cum_write"]),
                         "open_files": metrics["open_files"],
                         "alert": False,
                     }
@@ -2045,10 +2295,24 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 svc_tag = " (scanned)" if svc_scanned else ""
                 print(
                     f"[PERF] total={total_ms:.2f}ms | svc_scan{svc_tag}={svc_ms:.2f}ms | "
-                    f"pids_cleanup={pids_ms:.2f}ms | proc_loop({len(current_pids)})={proc_ms:.2f}ms | "
+                    f"pids_cleanup={pids_ms:.2f}ms | proc_loop({checked_pids_count}/{len(current_pids)})={proc_ms:.2f}ms | "
                     f"svc_rows={svc_rows_ms:.2f}ms | callafter={dispatch_ms:.2f}ms",
                     flush=True,
                 )
+                if proc_ms > 150.0:
+                    slow_pids.sort(reverse=True)
+                    top_str = (
+                        ", ".join(
+                            f"PID {spid}({sname}):{sms:.1f}ms[{sdetail}]" for sms, spid, sname, sdetail in slow_pids[:3]
+                        )
+                        or "none>=5ms"
+                    )
+                    print(
+                        f"[PERF-SLOW] checked={checked_pids_count} | io={io_total_ms:.2f}ms | "
+                        f"meta={meta_total_ms:.2f}ms | cpu={cpu_total_ms:.2f}ms | mem={mem_total_ms:.2f}ms | "
+                        f"top3={top_str}",
+                        flush=True,
+                    )
 
             elapsed = time.monotonic() - loop_start
             sleep_time = max(0.05, (interval_ms / 1000.0) - elapsed)
@@ -2156,7 +2420,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if any_alert:
             if self.last_badge_alert is not True:
                 self.SetIcon(self.frame_icon_alert)
-                self.status_badge.SetLabel(" 狀態：超過警報上限 ")
+                self.status_badge.SetLabel(" 狀態：超過警報閾值 ")
                 self.status_badge.SetBackgroundColour(wx.Colour(*palette["warn_bg"]))
                 self.status_badge.SetForegroundColour(wx.Colour(*palette["warn_fg"]))
                 parent = self.status_badge.GetParent()
@@ -2181,7 +2445,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             if self.tray_icon is not None:
                 self.tray_icon.update_state(
                     is_alert=False,
-                    tooltip=f"程序寫入監測正常 | 寫入上限：{limit_str}",
+                    tooltip=f"程序寫入監測正常 | 寫入閾值：{limit_str}",
                 )
 
     def _get_descendant_write_stats(self, root_pid: int) -> tuple[int, int, float, float]:
@@ -2318,11 +2582,16 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 )
                 return
             pid = int(row["pid"])
+            svc_name_val = str(row.get("svc_name", ""))
+            start_type_val = str(row.get("start_type") or "")
+            if not start_type_val and svc_name_val:
+                start_type_val = self._query_service_start_type(svc_name_val)
+                row["start_type"] = start_type_val
             exe_path = self._get_exe_path_label(pid)
             alert_text = "超標警報" if row.get("alert") else "正常"
             text = (
                 f"類型：系統服務 (Service)    | "
-                f"啟動類型：{row.get('start_type', '-')}    | 警報狀態：{alert_text}\n"
+                f"啟動類型：{start_type_val or '-'}    | 警報狀態：{alert_text}\n"
                 f"服務名稱：{row.get('svc_name', '-')}    | 顯示名稱：{row.get('display_name', '-')}    | "
                 f"PID：{pid}    | 宿主程序：{row.get('proc_name', '-')}\n"
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
