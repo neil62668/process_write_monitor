@@ -10,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -769,6 +769,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self._last_known_proc_metrics: dict[int, dict[str, Any]] = {}
         self._cached_services: list[dict[str, Any]] = []
         self._last_svc_scan_mono: float = 0.0
+        self._svc_start_type_cache: dict[str, str] = {}
         self._last_ui_sig: tuple[Any, ...] | None = None
         self.latest_proc_rows: list[dict[str, Any]] = []
         self.latest_svc_rows: list[dict[str, Any]] = []
@@ -1038,8 +1039,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def _build_proc_context_menu(self, pid: int, has_exe: bool) -> wx.Menu:
         menu = wx.Menu()
-        menu.Append(self.ID_PROC_END_TASK, "結束工作")
-        menu.Append(self.ID_PROC_END_TREE, "結束處理程序樹狀目錄")
+        menu.Append(self.ID_PROC_END_TASK, "結束程序")
+        menu.Append(self.ID_PROC_END_TREE, "結束程序樹")
         menu.AppendSeparator()
         open_loc_item = menu.Append(self.ID_PROC_OPEN_LOCATION, "開啟檔案位置")
         props_item = menu.Append(self.ID_PROC_PROPERTIES, "內容")
@@ -1367,6 +1368,24 @@ class ProcessWriteMonitorFrame(wx.Frame):
     def _run_proc_end_task(self, pid: int, name: str) -> None:
         try:
             proc = psutil.Process(pid)
+            try:
+                children = proc.children(recursive=True)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                children = []
+            if children:
+                dlg = wx.MessageDialog(
+                    self,
+                    f"程序 {name} (PID: {pid}) 目前底下有 {len(children)} 個子程序。\n\n"
+                    "「結束程序」只會終止此程序本身，子程序不會一併結束。\n"
+                    "若要連同子程序一起關閉，請取消並改選「結束程序樹」。\n\n"
+                    "確定要只結束此程序嗎？",
+                    "確認結束父程序",
+                    wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                )
+                ans = dlg.ShowModal()
+                dlg.Destroy()
+                if ans != wx.ID_YES:
+                    return
             proc.terminate()
             try:
                 proc.wait(timeout=1.5)
@@ -1374,7 +1393,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 pass
             self.wake_event.set()
         except psutil.NoSuchProcess:
-            wx.MessageBox(f"程序 {name} (PID: {pid}) 已經結束。", "結束工作", wx.OK | wx.ICON_INFORMATION, self)
+            wx.MessageBox(f"程序 {name} (PID: {pid}) 已經結束。", "結束程序", wx.OK | wx.ICON_INFORMATION, self)
         except psutil.AccessDenied:
             wx.MessageBox(
                 f"權限不足，無法結束程序 {name} (PID: {pid})。\n若為系統或受保護程序，請改以系統管理員權限執行。",
@@ -1389,13 +1408,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
         try:
             root_proc = psutil.Process(pid)
         except psutil.NoSuchProcess:
-            wx.MessageBox(
-                f"程序 {name} (PID: {pid}) 已經結束。", "結束處理程序樹狀目錄", wx.OK | wx.ICON_INFORMATION, self
-            )
+            wx.MessageBox(f"程序 {name} (PID: {pid}) 已經結束。", "結束程序樹", wx.OK | wx.ICON_INFORMATION, self)
             return
         except psutil.AccessDenied:
             wx.MessageBox(
-                f"權限不足，無法存取處理程序樹狀目錄 {name} (PID: {pid})。",
+                f"權限不足，無法存取程序樹 {name} (PID: {pid})。",
                 "權限不足",
                 wx.OK | wx.ICON_WARNING,
                 self,
@@ -1435,12 +1452,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.wake_event.set()
 
         if denied_pids or errors:
-            msg_lines = [f"已嘗試終止 {terminated_count} 個處理程序。"]
+            msg_lines = [f"已嘗試終止 {terminated_count} 個程序。"]
             if denied_pids:
                 msg_lines.append(f"權限不足無法結束的 PID：{', '.join(str(p) for p in denied_pids)}")
             if errors:
                 msg_lines.extend(errors[:5])
-            wx.MessageBox("\n".join(msg_lines), "結束處理程序樹狀目錄", wx.OK | wx.ICON_WARNING, self)
+            wx.MessageBox("\n".join(msg_lines), "結束程序樹", wx.OK | wx.ICON_WARNING, self)
 
     def _run_proc_open_location(self, pid: int, name: str) -> None:
         exe_path = self._context_target_exe_path or self._get_existing_exe_path(pid)
@@ -1806,13 +1823,21 @@ class ProcessWriteMonitorFrame(wx.Frame):
         ]
 
     def _query_service_start_type(self, svc_name: str) -> str:
-        """延後查詢單一服務的啟動類型（僅在選取該服務顯示詳細資訊時呼叫）"""
+        """查詢並快取單一服務的啟動類型，避免重複查詢"""
         if not svc_name:
             return ""
+        key = svc_name.lower()
+        with self.lock:
+            if key in self._svc_start_type_cache:
+                return self._svc_start_type_cache[key]
         try:
-            return str(psutil.win_service_get(svc_name).start_type() or "")
+            val = str(psutil.win_service_get(svc_name).start_type() or "")
         except Exception:
-            return ""
+            val = ""
+        if val:
+            with self.lock:
+                self._svc_start_type_cache[key] = val
+        return val
 
     def _enum_active_services_win32(self) -> list[dict[str, Any]] | None:
         """透過 Win32 EnumServicesStatusExW 單次列舉所有執行中（PID > 0）服務"""
@@ -2250,11 +2275,17 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 if not has_recent_write:
                     continue
 
+                svc_name_str = svc["svc_name"]
+                start_type_str = str(svc.get("start_type") or "")
+                if not start_type_str and svc_name_str:
+                    start_type_str = self._query_service_start_type(svc_name_str)
+                    svc["start_type"] = start_type_str
+
                 active_service_rows.append(
                     {
-                        "svc_name": svc["svc_name"],
+                        "svc_name": svc_name_str,
                         "display_name": svc["display_name"],
-                        "start_type": svc["start_type"],
+                        "start_type": start_type_str,
                         "pid": spid,
                         "pid_str": str(spid),
                         "proc_name": metrics["name"],
@@ -2363,10 +2394,19 @@ class ProcessWriteMonitorFrame(wx.Frame):
         threshold_bps = self._get_threshold_bytes_per_sec()
         alert_count = 0
 
+        parent_pids = {
+            r["ppid"]
+            for r in proc_rows
+            if isinstance(r.get("pid"), int) and isinstance(r.get("ppid"), int) and r["ppid"] != r["pid"]
+        }
+
         for r in proc_rows:
             if r["write_bps"] > threshold_bps:
                 r["alert"] = True
                 alert_count += 1
+            base_name = str(r.get("name", ""))
+            if r.get("pid") in parent_pids and not base_name.endswith(" (父)"):
+                r["name"] = f"{base_name} (父)"
 
         for r in svc_rows:
             if r["write_bps"] > threshold_bps:
@@ -2561,7 +2601,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 child_summary = "子進程：0 個"
             text = (
                 f"類型：一般程序 (Process)    | 警報狀態：{alert_text}\n"
-                f"名稱：{row.get('name', '-')}    | PID：{pid}    | 父處理程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
+                f"名稱：{row.get('name', '-')}    | PID：{pid}    | 父程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{cum_display_str}\n"
                 f"{child_summary}\n"
