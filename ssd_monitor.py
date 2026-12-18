@@ -10,8 +10,8 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.3.3"
-APP_TITLE = "磁碟大量寫入監測工具"
+__version__ = "1.3.5"
+APP_TITLE = "ProcessWriteMonitor"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
 SASH_POSITION = 200  # 分割線位置
@@ -22,6 +22,9 @@ MEDIUM_ACTIVE_CHECK_INTERVAL = 0.3  # 中頻檢查間隔下限（秒）
 MAX_MEDIUM_ACTIVE_CHECK_INTERVAL = 3.0  # 中頻檢查間隔上限（秒）
 SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
 OPEN_FILES_CACHE_TTL_SECONDS = 10.0  # 開啟檔案摘要快取有效時間（秒）
+CUM_ALERT_COOLDOWN_SECONDS = 300.0  # 同一程序再次通知的最短冷卻秒數
+CUM_ALERT_STEP_RATIO = 1.5  # 跨過前次通知量的倍率才提前再通知
+CUM_ALERT_MAX_ITEMS_IN_TOAST = 3  # 單則通知最多列幾個程序
 
 PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
 
@@ -614,6 +617,8 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
 
     ID_RESTORE = wx.NewIdRef()
     ID_ADMIN = wx.NewIdRef()
+    ID_MUTE_30M = wx.NewIdRef()
+    ID_CLEAR_ALERT_HISTORY = wx.NewIdRef()
     ID_EXIT = wx.NewIdRef()
 
     def __init__(self, frame: "ProcessWriteMonitorFrame") -> None:
@@ -624,11 +629,13 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         self.current_alert: bool = False
         self.last_tooltip: str = ""
         self._icon_initialized: bool = False
-        self.update_state(is_alert=False, tooltip=f"{APP_TITLE} v{__version__} - 正常")
+        self.update_state(is_alert=False, tooltip=f"{APP_TITLE} {__version__} - 正常")
 
         self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, self.on_restore)
         self.Bind(wx.EVT_MENU, self.on_restore, id=self.ID_RESTORE)
         self.Bind(wx.EVT_MENU, self.on_admin, id=self.ID_ADMIN)
+        self.Bind(wx.EVT_MENU, self.on_mute_30m, id=self.ID_MUTE_30M)
+        self.Bind(wx.EVT_MENU, self.on_clear_alert_history, id=self.ID_CLEAR_ALERT_HISTORY)
         self.Bind(wx.EVT_MENU, self.on_exit, id=self.ID_EXIT)
 
     def update_state(self, is_alert: bool, tooltip: str) -> None:
@@ -645,6 +652,10 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         if not is_admin():
             menu.Append(self.ID_ADMIN, "使用系統管理員權限重新啟動")
         menu.AppendSeparator()
+        mute_label = "取消暫停累積寫入通知" if self.frame.is_cum_alert_muted() else "暫停累積寫入通知（30 分鐘）"
+        menu.Append(self.ID_MUTE_30M, mute_label)
+        menu.Append(self.ID_CLEAR_ALERT_HISTORY, "清除累積寫入已通知紀錄")
+        menu.AppendSeparator()
         menu.Append(self.ID_EXIT, "結束工具")
         return menu
 
@@ -653,6 +664,12 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
 
     def on_admin(self, event: wx.Event) -> None:
         self.frame.prompt_and_relaunch_admin(force_prompt=False)
+
+    def on_mute_30m(self, event: wx.Event) -> None:
+        self.frame.toggle_cum_alert_mute(minutes=30)
+
+    def on_clear_alert_history(self, event: wx.Event) -> None:
+        self.frame.reset_cum_alert_history()
 
     def on_exit(self, event: wx.Event) -> None:
         self.frame.force_close()
@@ -751,7 +768,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
     def __init__(self) -> None:
         style = wx.DEFAULT_FRAME_STYLE | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX | wx.RESIZE_BORDER
         super().__init__(
-            None, title=f"{APP_TITLE} v{__version__}", size=(APP_WINDOW_WIDTH, APP_WINDOW_HEIGHT), style=style
+            None, title=f"{APP_TITLE} {__version__}", size=(APP_WINDOW_WIDTH, APP_WINDOW_HEIGHT), style=style
         )
 
         self.admin_mode: bool = is_admin()
@@ -805,6 +822,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.lock = threading.Lock()
         self.last_badge_alert: bool | None = None
         self.tray_icon = None
+        self._init_cum_alert_state()
 
         self._build_ui()
         self.tray_icon = SSDTrayIcon(self)
@@ -895,6 +913,26 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.hold_input.SetMaxLength(3)
         self.hold_input.Bind(wx.EVT_TEXT, self.on_hold_changed)
         row1.Add(self.hold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+
+        self.cum_alert_cb = wx.CheckBox(panel, label="累積寫入通知")
+        self.cum_alert_cb.SetValue(True)
+        self.cum_alert_cb.Bind(wx.EVT_CHECKBOX, self.on_cum_alert_toggle)
+        row1.Add(self.cum_alert_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+
+        self.cum_threshold_input = wx.TextCtrl(
+            panel,
+            value="100",
+            size=(50, -1),
+            validator=NumericValidator(allow_decimal=False),
+        )
+        self.cum_threshold_input.SetMaxLength(3)
+        self.cum_threshold_input.Bind(wx.EVT_TEXT, self.on_cum_threshold_changed)
+        row1.Add(self.cum_threshold_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+
+        self.cum_unit_choice = wx.Choice(panel, choices=["MB", "GB"])
+        self.cum_unit_choice.SetSelection(0)
+        self.cum_unit_choice.Bind(wx.EVT_CHOICE, self.on_cum_threshold_changed)
+        row1.Add(self.cum_unit_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
         self.reset_cum_btn = wx.Button(panel, label="重設累積寫入")
         self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
@@ -1526,11 +1564,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
         with self.lock:
             for pid in list(self.cum_write_map.keys()):
                 self.cum_write_map[pid] = 0.0
+            self._cum_alert_history.clear()
         self.wake_event.set()
 
     def _update_title_and_admin_ui(self) -> None:
         role_text = "系統管理員" if self.admin_mode else "一般權限"
-        self.SetTitle(f"{APP_TITLE} v{__version__} [{role_text}]")
+        self.SetTitle(f"{APP_TITLE} {__version__} [{role_text}]")
         if self.admin_mode:
             self.admin_btn.SetLabel("目前已是系統管理員權限")
             self.admin_btn.Enable(False)
@@ -1656,9 +1695,11 @@ class ProcessWriteMonitorFrame(wx.Frame):
             ctrl.SetBackgroundColour(input_bg)
             ctrl.SetForegroundColour(input_fg)
 
-        for choice_ctrl in (self.unit_choice, self.theme_choice):
+        for choice_ctrl in (self.unit_choice, self.theme_choice, self.cum_unit_choice):
             choice_ctrl.SetBackgroundColour(input_bg)
             choice_ctrl.SetForegroundColour(input_fg)
+        self.cum_threshold_input.SetBackgroundColour(input_bg)
+        self.cum_threshold_input.SetForegroundColour(input_fg)
 
         self.detail_text.SetBackgroundColour(input_bg)
         self.detail_text.SetForegroundColour(input_fg)
@@ -2450,6 +2491,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self._sync_svc_selection(svc_rows)
         self._refresh_detail_panel()
 
+        cum_hits = self._collect_cum_threshold_hits(proc_rows)
+        if cum_hits:
+            self._dispatch_cum_alert_notification(cum_hits)
+
         hold_str = str(hold_seconds)
         limit_str = "未啟用" if threshold_bps == float("inf") else format_rate(threshold_bps)
         ui_sig = (len(proc_rows), len(svc_rows), interval_ms, hold_str, limit_str, alert_count, any_alert)
@@ -2495,6 +2540,117 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     is_alert=False,
                     tooltip=f"程序寫入監測正常 | 寫入閾值：{limit_str}",
                 )
+
+    def _init_cum_alert_state(self) -> None:
+        self.cum_alert_enabled: bool = True
+        self.cum_alert_threshold_bytes: int = 100 * 1024 * 1024
+        self.cum_alert_mute_until: float = 0.0
+        self._cum_alert_history: dict[tuple[int, str], dict[str, float | int]] = {}
+
+    def is_cum_alert_muted(self) -> bool:
+        with self.lock:
+            return time.monotonic() < self.cum_alert_mute_until
+
+    def toggle_cum_alert_mute(self, minutes: int = 30) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if now < self.cum_alert_mute_until:
+                self.cum_alert_mute_until = 0.0
+            else:
+                self.cum_alert_mute_until = now + minutes * 60.0
+
+    def reset_cum_alert_history(self) -> None:
+        with self.lock:
+            self._cum_alert_history.clear()
+
+    def on_cum_alert_toggle(self, event: wx.Event) -> None:
+        with self.lock:
+            self.cum_alert_enabled = bool(self.cum_alert_cb.GetValue())
+
+    def on_cum_threshold_changed(self, event: wx.Event) -> None:
+        raw = self.cum_threshold_input.GetValue().strip()
+        unit = self.cum_unit_choice.GetStringSelection()
+        multiplier = 1024**3 if unit == "GB" else 1024**2
+        if not raw:
+            val = 1
+        else:
+            try:
+                val = int(raw)
+            except ValueError:
+                return
+            val = max(1, min(999, val))
+        with self.lock:
+            self.cum_alert_threshold_bytes = val * multiplier
+
+    def _collect_cum_threshold_hits(self, proc_rows: list[dict[str, Any]]) -> list[tuple[str, int, float]]:
+        now = time.monotonic()
+        with self.lock:
+            if not self.cum_alert_enabled or self.cum_alert_threshold_bytes < 1024**2:
+                return []
+            if now < self.cum_alert_mute_until:
+                return []
+            threshold = float(self.cum_alert_threshold_bytes)
+            hits: list[tuple[str, int, float]] = []
+            active_keys: set[tuple[int, str]] = set()
+
+            for r in proc_rows:
+                pid_val = r.get("pid")
+                if not isinstance(pid_val, int):
+                    continue
+                raw_name = str(r.get("raw_name") or r.get("name") or "未知程序")
+                cum_bytes = float(r.get("cum_write", 0.0) or 0.0)
+                key = (pid_val, raw_name)
+                active_keys.add(key)
+
+                if cum_bytes < threshold:
+                    continue
+
+                prev = self._cum_alert_history.get(key)
+                should_notify = False
+                if prev is None:
+                    should_notify = True
+                else:
+                    elapsed = now - float(prev["last_notified_ts"])
+                    prev_bytes = float(prev["last_notified_bytes"])
+                    crossed_step = cum_bytes >= prev_bytes * CUM_ALERT_STEP_RATIO
+                    if elapsed >= CUM_ALERT_COOLDOWN_SECONDS or crossed_step:
+                        should_notify = True
+
+                if should_notify:
+                    self._cum_alert_history[key] = {
+                        "last_notified_ts": now,
+                        "last_notified_bytes": cum_bytes,
+                    }
+                    hits.append((raw_name, pid_val, cum_bytes))
+
+            for stale_key in [k for k in self._cum_alert_history if k not in active_keys]:
+                del self._cum_alert_history[stale_key]
+
+        hits.sort(key=lambda item: item[2], reverse=True)
+        return hits
+
+    def _dispatch_cum_alert_notification(self, hits: list[tuple[str, int, float]]) -> None:
+        if not hits:
+            return
+        with self.lock:
+            threshold_bytes = self.cum_alert_threshold_bytes
+        threshold_str = format_size(threshold_bytes)
+        top_hits = hits[:CUM_ALERT_MAX_ITEMS_IN_TOAST]
+        lines = [f"{name} (PID {pid})：{format_size(cum_bytes)}" for name, pid, cum_bytes in top_hits]
+        if len(hits) > CUM_ALERT_MAX_ITEMS_IN_TOAST:
+            lines.append(f"...另有 {len(hits) - CUM_ALERT_MAX_ITEMS_IN_TOAST} 個程序超標")
+
+        title = f"累積寫入超過閾值（{threshold_str}）"
+        body = "\n".join(lines)
+
+        if self.tray_icon is not None and hasattr(self.tray_icon, "ShowBalloon"):
+            try:
+                self.tray_icon.ShowBalloon(title, body, msec=8000, flags=wx.ICON_WARNING)
+                return
+            except Exception:
+                pass
+        notif = wx.adv.NotificationMessage(title, body, parent=self, flags=wx.ICON_WARNING)
+        notif.Show(timeout=8)
 
     def _get_descendant_write_stats(self, root_pid: int) -> tuple[int, int, float, float]:
         """計算指定 PID 底下的 (直接子程序數, 全部子孫程序數, 子孫即時寫入速率加總, 子孫累積寫入加總)"""
@@ -2710,4 +2866,5 @@ class ProcessWriteMonitorApp(wx.App):
 
 if __name__ == "__main__":
     app = ProcessWriteMonitorApp(False)
+    app.SetAppName(APP_TITLE)
     app.MainLoop()
