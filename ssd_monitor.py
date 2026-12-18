@@ -14,9 +14,15 @@ __version__ = "1.3.3"
 APP_TITLE = "磁碟大量寫入監測工具"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
-SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
 SASH_POSITION = 200  # 分割線位置
 DETAIL_PANE_HEIGHT = 107  # 詳細資訊面板高度
+
+HOT_ACTIVE_SECONDS = 2.0  # 最近幾秒內有 I/O 活動或寫入視為高頻（每輪檢查）
+MEDIUM_ACTIVE_CHECK_INTERVAL = 0.3  # 中頻檢查間隔下限（秒）
+MAX_MEDIUM_ACTIVE_CHECK_INTERVAL = 3.0  # 中頻檢查間隔上限（秒）
+SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
+OPEN_FILES_CACHE_TTL_SECONDS = 10.0  # 開啟檔案摘要快取有效時間（秒）
+
 PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
 
 THEME_MODES = [
@@ -243,7 +249,7 @@ def is_admin() -> bool:
 
 
 def relaunch_as_admin() -> bool:
-    """使用 UAC (runas) 以系統管理員權限重啟"""
+    """使用 UAC (runas) 以系統管理員權限重新啟動"""
     try:
         if getattr(sys, "frozen", False):
             executable = sys.executable
@@ -372,12 +378,6 @@ def format_size(num_bytes: float) -> str:
     if num_bytes >= 1024:
         return f"{num_bytes / 1024:.1f} KB"
     return f"{num_bytes:.0f} B"
-
-
-OPEN_FILES_CACHE_TTL_SECONDS = 10.0
-HOT_ACTIVE_SECONDS = 2.0  # 最近幾秒內有 I/O 活動或寫入視為高頻（每輪檢查）
-MEDIUM_ACTIVE_CHECK_INTERVAL = 0.3  # 中頻檢查間隔下限（秒）
-MAX_MEDIUM_ACTIVE_CHECK_INTERVAL = 3.0  # 中頻檢查間隔上限（秒）
 
 
 def get_process_open_files_summary(
@@ -539,7 +539,7 @@ class NumericValidator(wx.Validator):
 
 
 class VirtualDataListCtrl(wx.ListCtrl):
-    """通用高效能虛擬列表，支援動態增減欄位與超標列高亮"""
+    """通用高效能虛擬清單，支援動態增減欄位與超標列高亮"""
 
     def __init__(
         self,
@@ -643,7 +643,7 @@ class SSDTrayIcon(wx.adv.TaskBarIcon):
         menu = wx.Menu()
         menu.Append(self.ID_RESTORE, "還原視窗")
         if not is_admin():
-            menu.Append(self.ID_ADMIN, "使用系統管理員權限重啟")
+            menu.Append(self.ID_ADMIN, "使用系統管理員權限重新啟動")
         menu.AppendSeparator()
         menu.Append(self.ID_EXIT, "結束工具")
         return menu
@@ -698,6 +698,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     BASE_PROC_COLUMNS: list[tuple[str, int, wx.ListColumnFormat, str]] = [
         ("程序名稱", 280, wx.LIST_FORMAT_LEFT, "name"),
+        ("父程序", 60, wx.LIST_FORMAT_CENTER, "is_parent_str"),
         ("PID", 60, wx.LIST_FORMAT_RIGHT, "pid"),
         ("PPID", 60, wx.LIST_FORMAT_RIGHT, "ppid"),
         ("使用者名稱", 160, wx.LIST_FORMAT_LEFT, "username"),
@@ -722,7 +723,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
     ]
 
     PROC_KEY_SORT_INFO: dict[str, tuple[Any, bool]] = {
-        "name": (lambda r: str(r["name"]).lower(), False),
+        "name": (lambda r: str(r.get("raw_name") or r["name"]).lower(), False),
+        "is_parent_str": (lambda r: 1 if r.get("is_parent") else 0, True),
         "pid": (lambda r: r["pid"], True),
         "ppid": (lambda r: r["ppid"], True),
         "username": (lambda r: str(r["username"]).lower(), False),
@@ -898,7 +900,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.reset_cum_btn.Bind(wx.EVT_BUTTON, self.on_reset_cum_write)
         row1.Add(self.reset_cum_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
 
-        self.admin_btn = wx.Button(panel, label="使用系統管理員權限重啟")
+        self.admin_btn = wx.Button(panel, label="使用系統管理員權限重新啟動")
         self.admin_btn.Bind(wx.EVT_BUTTON, lambda event: self.prompt_and_relaunch_admin(force_prompt=False))
         row1.Add(self.admin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
 
@@ -1050,8 +1052,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def _build_svc_context_menu(self) -> wx.Menu:
         menu = wx.Menu()
-        menu.Append(self.ID_SVC_STOP, "停止")
-        menu.Append(self.ID_SVC_RESTART, "重新啟動")
+        menu.Append(self.ID_SVC_STOP, "停止服務")
+        menu.Append(self.ID_SVC_RESTART, "重新啟動服務")
         return menu
 
     def _popup_proc_context_menu_for_row(self, row_idx: int, screen_pos: wx.Point | None = None) -> None:
@@ -1229,13 +1231,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
             time.sleep(0.2)
 
     def _confirm_service_action(self, svc_name: str, display_name: str, action_label: str) -> bool:
-        """執行停止或重啟服務前的 UAC 權限檢查、防呆確認與關鍵服務警告"""
+        """執行停止或重新啟動服務前的 UAC 權限檢查、防呆確認與關鍵服務警告"""
         label = f"{display_name} ({svc_name})" if display_name != svc_name else svc_name
         if not self.admin_mode:
             dlg = wx.MessageDialog(
                 self,
                 f"目前為「一般權限」，{action_label}服務「{label}」通常需要系統管理員 (UAC) 權限。\n\n"
-                "是否立即以系統管理員權限重啟？",
+                "是否立即以系統管理員權限重新啟動？",
                 "需要系統管理員權限 (UAC)",
                 wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
             )
@@ -1247,7 +1249,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
         is_critical = svc_name.lower() in self.CRITICAL_SERVICES
         warning_prefix = (
-            "【高風險警告】此服務屬於系統核心或關鍵元件，停止或重啟可能導致系統異常或相依服務中斷！\n\n"
+            "【高風險警告】此服務屬於系統核心或關鍵元件，停止或重新啟動可能導致系統異常或相依服務中斷！\n\n"
             if is_critical
             else ""
         )
@@ -1533,7 +1535,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.admin_btn.SetLabel("目前已是系統管理員權限")
             self.admin_btn.Enable(False)
         else:
-            self.admin_btn.SetLabel("使用系統管理員權限重啟")
+            self.admin_btn.SetLabel("使用系統管理員權限重新啟動")
             self.admin_btn.Enable(True)
 
     def prompt_and_relaunch_admin(self, force_prompt: bool = False) -> None:
@@ -1545,7 +1547,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             dlg = wx.MessageDialog(
                 self,
                 "部分系統服務與受保護程序需要系統管理員 (UAC) 權限才能完整讀取 I/O 與開啟檔案。\n\n"
-                "是否立即以系統管理員權限重啟？",
+                "是否立即以系統管理員權限重新啟動？",
                 "需要系統管理員權限 (UAC)",
                 wx.YES_NO | wx.ICON_WARNING,
             )
@@ -1558,8 +1560,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.force_close()
         else:
             wx.MessageBox(
-                "無法自動以系統管理員權限重啟，請對工具按右鍵選擇「以系統管理員身分執行」。",
-                "重啟失敗",
+                "無法自動以系統管理員權限重新啟動，請對工具按右鍵選擇「以系統管理員身分執行」。",
+                "重新啟動失敗",
                 wx.OK | wx.ICON_ERROR,
                 self,
             )
@@ -1962,7 +1964,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         return services
 
     def _background_poll_loop(self) -> None:
-        """背景執行緒依設定週期採集，並累計存活 PID 的寫入量"""
+        """背景執行緒依查詢間隔採集，並累計存活 PID 的寫入量"""
         num_cpus = psutil.cpu_count(logical=True) or 1
         enable_perf_log = bool(PRINT_PERF_DEBUG)
 
@@ -2066,7 +2068,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                                                 active_proc_rows.append(med_row)
                                     continue
                         else:
-                            idle_check_interval = 2.5 + (pid % 15) * 0.25
+                            idle_check_interval = 3 + (pid % 16) * 0.2
                             if (now - prev_entry[0]) < idle_check_interval:
                                 continue
 
@@ -2191,6 +2193,9 @@ class ProcessWriteMonitorFrame(wx.Frame):
                     open_files_summary = cached_of[1] if cached_of is not None else "-"
 
                     entry: dict[str, Any] = {
+                        "raw_name": name,
+                        "is_parent": False,
+                        "is_parent_str": "",
                         "name": name,
                         "pid": pid,
                         "ppid": ppid,
@@ -2351,7 +2356,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.wake_event.wait(sleep_time)
 
     def _sync_proc_selection(self, sorted_proc: list[dict[str, Any]]) -> None:
-        """在列表重排或刷新後，維持藍底選取列與 selected_pid 一致"""
+        """在清單重排或刷新後，維持藍底選取列與 selected_pid 一致"""
         if self.selected_source != "proc" or self.selected_pid is None:
             return
         new_idx = next((i for i, r in enumerate(sorted_proc) if r.get("pid") == self.selected_pid), -1)
@@ -2365,7 +2370,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.proc_list.Select(cur_idx, on=0)
 
     def _sync_svc_selection(self, svc_rows: list[dict[str, Any]]) -> None:
-        """在服務列表重排或刷新後，維持藍底選取列與 selected_svc_name 一致"""
+        """在服務清單重排或刷新後，維持藍底選取列與 selected_svc_name 一致"""
         if self.selected_source != "svc" or not self.selected_svc_name:
             return
         new_idx = next((i for i, r in enumerate(svc_rows) if r.get("svc_name") == self.selected_svc_name), -1)
@@ -2404,9 +2409,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
             if r["write_bps"] > threshold_bps:
                 r["alert"] = True
                 alert_count += 1
-            base_name = str(r.get("name", ""))
-            if r.get("pid") in parent_pids and not base_name.endswith(" (父)"):
-                r["name"] = f"{base_name} (父)"
+            raw_name = str(r.get("raw_name") or r.get("name", ""))
+            is_parent = r.get("pid") in parent_pids
+            r["raw_name"] = raw_name
+            r["is_parent"] = is_parent
+            r["is_parent_str"] = "Yes" if is_parent else ""
+            r["name"] = raw_name
 
         for r in svc_rows:
             if r["write_bps"] > threshold_bps:
@@ -2489,7 +2497,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 )
 
     def _get_descendant_write_stats(self, root_pid: int) -> tuple[int, int, float, float]:
-        """計算指定 PID 底下的 (直接子進程數, 全部子孫進程數, 子孫即時寫入速率加總, 子孫累積寫入加總)"""
+        """計算指定 PID 底下的 (直接子程序數, 全部子孫程序數, 子孫即時寫入速率加總, 子孫累積寫入加總)"""
         children_by_ppid: dict[int, list[dict[str, Any]]] = {}
         for r in self.latest_proc_rows:
             pid_val = r.get("pid")
@@ -2524,7 +2532,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             return "0 (無/系統)"
         for r in self.latest_proc_rows:
             if r.get("pid") == ppid:
-                return f"{r.get('name', '未知')} ({ppid})"
+                return f"{r.get('raw_name') or r.get('name', '未知')} ({ppid})"
         proc = self.proc_cache.get(ppid)
         if proc is not None:
             try:
@@ -2596,16 +2604,16 @@ class ProcessWriteMonitorFrame(wx.Frame):
             total_cum_w = self_cum_w + desc_cum_w
             cum_display_str = format_size(total_cum_w) if total_desc_cnt > 0 else str(row.get("cum_write_str", "-"))
             if total_desc_cnt > 0:
-                child_summary = f"子進程：{direct_cnt} 個 (含子孫共 {total_desc_cnt} 個)"
+                child_summary = f"子程序：{direct_cnt} 個 (含子孫共 {total_desc_cnt} 個)"
             else:
-                child_summary = "子進程：0 個"
+                child_summary = "子程序：0 個"
             text = (
                 f"類型：一般程序 (Process)    | 警報狀態：{alert_text}\n"
-                f"名稱：{row.get('name', '-')}    | PID：{pid}    | 父程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
+                f"名稱：{row.get('raw_name') or row.get('name', '-')}    | PID：{pid}    | 父程序：{parent_label}    | 使用者：{row.get('username', '-')}\n"
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{cum_display_str}\n"
                 f"{child_summary}\n"
-                f"映像檔路徑：{exe_path}\n"
+                f"檔案路徑：{exe_path}\n"
                 f"開啟檔案：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
             )
             self.detail_text.SetValue(text)
@@ -2636,7 +2644,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 f"PID：{pid}    | 宿主程序：{row.get('proc_name', '-')}\n"
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{row.get('cum_write_str', '-')}\n"
-                f"映像檔路徑：{exe_path}\n"
+                f"檔案路徑：{exe_path}\n"
                 f"開啟檔案：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
             )
             self.detail_text.SetValue(text)
