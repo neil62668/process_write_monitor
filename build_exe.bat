@@ -6,7 +6,7 @@ title Building Process Write Monitor EXE (Reusable VENV - Python 3.12)
 cd /d "%~dp0"
 
 :: 0. 定義目標主程式與輸出 EXE 名稱
-set "TARGET_SCRIPT=ssd_monitor.py"
+set "TARGET_SCRIPT=process_write_monitor.py"
 set "TARGET_NAME=Process Write Monitor"
 set "EXE_NAME=ProcessWriteMonitor.exe"
 
