@@ -10,7 +10,7 @@ import wx
 import wx.adv
 import wx.dataview
 
-__version__ = "1.3.5"
+__version__ = "1.3.6"
 APP_TITLE = "ProcessWriteMonitor"
 APP_WINDOW_WIDTH = 1180
 APP_WINDOW_HEIGHT = 660
@@ -22,11 +22,61 @@ MEDIUM_ACTIVE_CHECK_INTERVAL = 0.3  # 中頻檢查間隔下限（秒）
 MAX_MEDIUM_ACTIVE_CHECK_INTERVAL = 3.0  # 中頻檢查間隔上限（秒）
 SVC_SCAN_INTERVAL_SECONDS = 5.0  # Windows 服務清單重掃間隔秒數
 OPEN_FILES_CACHE_TTL_SECONDS = 10.0  # 開啟檔案摘要快取有效時間（秒）
+PROBE_DEBOUNCE_MS = 450  # 點選程序後啟動 2 秒取樣的防抖延遲（毫秒）
+PROBE_DURATION_SECONDS = 2.0  # 單次取樣持續時間（秒）
+PROBE_MAX_SNAPSHOT_ITEMS = 6  # 詳細資訊面板最多顯示幾筆開啟檔案快照
 CUM_ALERT_COOLDOWN_SECONDS = 300.0  # 同一程序再次通知的最短冷卻秒數
 CUM_ALERT_STEP_RATIO = 1.5  # 跨過前次通知量的倍率才提前再通知
 CUM_ALERT_MAX_ITEMS_IN_TOAST = 3  # 單則通知最多列幾個程序
 
 PRINT_PERF_DEBUG = True  # 是否在控制台輸出效能除錯資訊
+
+STATIC_OPEN_FILE_EXTS = {
+    ".ttf",
+    ".otf",
+    ".ttc",
+    ".fon",
+    ".pak",
+    ".nls",
+    ".mui",
+    ".mun",
+    ".dll",
+    ".pyd",
+    ".so",
+    ".sys",
+    ".exe",
+    ".drv",
+    ".ocx",
+    ".ico",
+    ".cur",
+    ".ani",
+    ".icm",
+    ".cat",
+    ".res",
+    ".pri",
+    ".winmd",
+    ".manifest",
+}
+
+OPEN_FILE_PRIORITY_KEYWORDS = (
+    ("local storage", 100),
+    ("indexeddb", 95),
+    ("sessions", 90),
+    ("session storage", 90),
+    ("cache", 80),
+    ("temp", 75),
+    ("tmp", 75),
+    ("appdata", 70),
+    ("logs", 65),
+    ("log", 60),
+    ("journal", 60),
+    ("wal", 60),
+    ("sqlite", 58),
+    (".db", 55),
+    (".ldb", 55),
+    (".log", 55),
+    (".evtx", 50),
+)
 
 THEME_MODES = [
     "Light",
@@ -420,6 +470,53 @@ def get_process_open_files_summary(
     return result
 
 
+def _score_open_file_path(path: str) -> int | None:
+    """評估開啟檔案路徑是否可能是動態寫入目標；靜態資源回傳 None"""
+    lower = path.lower()
+    _, ext = os.path.splitext(lower)
+    if ext in STATIC_OPEN_FILE_EXTS:
+        return None
+    if "\\windows\\fonts\\" in lower or "\\windows\\globalization\\" in lower:
+        return None
+    score = 10
+    for kw, weight in OPEN_FILE_PRIORITY_KEYWORDS:
+        if kw in lower:
+            if weight > score:
+                score = weight
+    return score
+
+
+def get_filtered_open_files_snapshot(
+    pid: int,
+    proc: psutil.Process | None = None,
+    max_items: int = PROBE_MAX_SNAPSHOT_ITEMS,
+) -> list[str]:
+    """取得過濾靜態資源並依動態路徑優先排序的開啟檔案快照（非寫入證明）"""
+    try:
+        target = proc if proc is not None else psutil.Process(pid)
+        open_files = target.open_files()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return []
+
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for f in open_files:
+        path = getattr(f, "path", None)
+        if not path:
+            continue
+        key = path.lower()
+        if key in seen:
+            continue
+        score = _score_open_file_path(path)
+        if score is None:
+            continue
+        seen.add(key)
+        scored.append((-score, path))
+
+    scored.sort(key=lambda item: (item[0], item[1].lower()))
+    return [path for _, path in scored[:max_items]]
+
+
 def get_base_dir() -> str:
     """取得程式或執行檔所在目錄"""
     if getattr(sys, "frozen", False):
@@ -782,6 +879,12 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self.proc_cache: dict[int, psutil.Process] = {}
         self.proc_meta_cache: dict[int, tuple[str, int, str]] = {}
         self.open_files_cache: dict[int, tuple[float, str]] = {}
+        self._probe_timer: wx.CallLater | None = None
+        self._probe_token: int = 0
+        self._probe_cancel_event: threading.Event | None = None
+        self._probe_thread: threading.Thread | None = None
+        self._probe_result_by_pid: dict[int, tuple[float, int, list[tuple[int, str, float]]]] = {}
+        self._probe_status_text: str = ""
         self.last_io_poll_map: dict[int, float] = {}
         self.last_write_bps_map: dict[int, float] = {}
         self.last_write_time_map: dict[int, float] = {}
@@ -2723,7 +2826,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         return "無法取得（權限受限或已結束）"
 
     def _resolve_detail_open_files(self, pid: int, fallback: str) -> str:
-        """僅在詳細資訊面板顯示選取項目時查詢開啟檔案，並使用 TTL 快取"""
+        """僅在詳細資訊面板顯示選取項目時查詢過濾排序後的開啟檔案快照，並使用 TTL 快取"""
         now_mono = time.monotonic()
         cached = self.open_files_cache.get(pid)
         if cached is not None and (now_mono - cached[0]) < OPEN_FILES_CACHE_TTL_SECONDS:
@@ -2734,13 +2837,130 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 proc = psutil.Process(pid)
             except Exception:
                 return fallback
-        summary = get_process_open_files_summary(
-            proc,
-            cache=self.open_files_cache,
-            now_mono=now_mono,
-            pid=pid,
-        )
+        filtered_paths = get_filtered_open_files_snapshot(pid, proc=proc, max_items=PROBE_MAX_SNAPSHOT_ITEMS)
+        if not filtered_paths:
+            summary = "-"
+        else:
+            shown = filtered_paths[:3]
+            extra = len(filtered_paths) - len(shown)
+            suffix = f" (+{extra})" if extra > 0 else ""
+            summary = "; ".join(shown) + suffix
+        self.open_files_cache[pid] = (now_mono, summary)
         return summary or fallback
+
+    def _collect_pid_tree(self, root_pid: int) -> list[int]:
+        """收集目標 PID 與其子孫 PID 樹"""
+        pids: list[int] = [root_pid]
+        seen: set[int] = {root_pid}
+        try:
+            proc = self.proc_cache.get(root_pid) or psutil.Process(root_pid)
+            for child in proc.children(recursive=True):
+                if child.pid not in seen:
+                    seen.add(child.pid)
+                    pids.append(child.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+        return pids
+
+    def _cancel_probe(self) -> None:
+        """取消尚未觸發的防抖計時器與執行中的 2 秒取樣執行緒"""
+        self._probe_token += 1
+        if self._probe_timer is not None:
+            try:
+                self._probe_timer.Stop()
+            except Exception:
+                pass
+            self._probe_timer = None
+        if self._probe_cancel_event is not None:
+            self._probe_cancel_event.set()
+            self._probe_cancel_event = None
+        self._probe_thread = None
+
+    def _schedule_probe_for_pid(self, pid: int) -> None:
+        """以 350ms 防抖啟動 2 秒純 Python（psutil）單次取樣"""
+        self._cancel_probe()
+        token = self._probe_token
+        self._probe_status_text = f"2 秒取樣：等待防抖啟動（PID {pid}）..."
+        self._probe_timer = wx.CallLater(
+            PROBE_DEBOUNCE_MS,
+            self._start_probe_worker,
+            pid,
+            token,
+        )
+
+    def _start_probe_worker(self, pid: int, token: int) -> None:
+        if self.is_exiting or token != self._probe_token:
+            return
+        cancel_event = threading.Event()
+        self._probe_cancel_event = cancel_event
+        self._probe_status_text = f"2 秒取樣：取樣中（PID {pid} 及子孫程序樹）..."
+        self._refresh_detail_panel()
+        t = threading.Thread(
+            target=self._run_probe_worker,
+            args=(pid, token, cancel_event),
+            daemon=True,
+        )
+        self._probe_thread = t
+        t.start()
+
+    def _run_probe_worker(
+        self,
+        pid: int,
+        token: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        tree_pids = self._collect_pid_tree(pid)
+        start_map: dict[int, tuple[float, str]] = {}
+        for p in tree_pids:
+            try:
+                proc = psutil.Process(p)
+                io = proc.io_counters()
+                start_map[p] = (float(io.write_bytes), proc.name())
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+
+        deadline = time.monotonic() + PROBE_DURATION_SECONDS
+        while time.monotonic() < deadline:
+            if cancel_event.is_set() or self.is_exiting or token != self._probe_token:
+                return
+            time.sleep(0.1)
+
+        if cancel_event.is_set() or self.is_exiting or token != self._probe_token:
+            return
+
+        total_delta = 0.0
+        per_pid: list[tuple[int, str, float]] = []
+        for p, (w0, name) in start_map.items():
+            try:
+                io = psutil.Process(p).io_counters()
+                dw = max(0.0, float(io.write_bytes) - w0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            if dw > 0.0:
+                total_delta += dw
+                per_pid.append((p, name, dw))
+
+        per_pid.sort(key=lambda item: item[2], reverse=True)
+        if not cancel_event.is_set() and not self.is_exiting and token == self._probe_token:
+            wx.CallAfter(self._on_probe_finished, pid, token, total_delta, len(tree_pids), per_pid)
+
+    def _on_probe_finished(
+        self,
+        pid: int,
+        token: int,
+        total_delta: float,
+        tree_count: int,
+        per_pid: list[tuple[int, str, float]],
+    ) -> None:
+        if self.is_exiting or token != self._probe_token:
+            return
+        self._probe_result_by_pid[pid] = (total_delta, tree_count, per_pid)
+        if total_delta > 0.0:
+            top_str = ", ".join(f"{name}({p}): +{format_size(dw)}" for p, name, dw in per_pid[:3])
+            self._probe_status_text = f"2 秒取樣完成（程序樹 {tree_count} 個）：+{format_size(total_delta)} [{top_str}]"
+        else:
+            self._probe_status_text = f"2 秒取樣完成（程序樹 {tree_count} 個）：期間無寫入增量（保留快照）"
+        self._refresh_detail_panel()
 
     def _refresh_detail_panel(self) -> None:
         if self.selected_source == "proc" and self.selected_pid is not None:
@@ -2770,8 +2990,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{cum_display_str}\n"
                 f"{child_summary}\n"
                 f"檔案路徑：{exe_path}\n"
-                f"開啟檔案：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
+                f"開啟檔案（快照，非寫入證明）：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
             )
+            if self._probe_status_text:
+                text += f"\n{self._probe_status_text}"
             self.detail_text.SetValue(text)
             return
 
@@ -2801,8 +3023,10 @@ class ProcessWriteMonitorFrame(wx.Frame):
                 f"CPU：{row.get('cpu_str', '-')}    | 記憶體：{row.get('mem_str', '-')}    | "
                 f"磁碟讀取：{row.get('read_str', '-')}    | 磁碟寫入：{row.get('write_str', '-')}    | 累積寫入：{row.get('cum_write_str', '-')}\n"
                 f"檔案路徑：{exe_path}\n"
-                f"開啟檔案：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
+                f"開啟檔案（快照，非寫入證明）：{self._resolve_detail_open_files(pid, str(row.get('open_files', '-')))}"
             )
+            if self._probe_status_text:
+                text += f"\n{self._probe_status_text}"
             self.detail_text.SetValue(text)
             return
 
@@ -2810,10 +3034,13 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def handle_proc_selected(self, pid: int | None, row_idx: int | None = None) -> None:
         if pid is not None:
+            changed = (self.selected_source != "proc") or (self.selected_pid != pid)
             self.selected_source = "proc"
             self.selected_pid = pid
             self.selected_svc_name = None
             self._set_pinned_proc(pid, row_idx=row_idx)
+            if changed:
+                self._schedule_probe_for_pid(pid)
             self._refresh_detail_panel()
 
     def on_proc_selected(self, event: wx.ListEvent) -> None:
@@ -2832,6 +3059,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
             self.selected_svc_name = str(row.get("svc_name", ""))
             self.selected_pid = int(row.get("pid", 0))
             self._set_pinned_proc(None)
+            if self.selected_pid is not None and self.selected_pid > 0:
+                self._schedule_probe_for_pid(self.selected_pid)
             self._refresh_detail_panel()
 
     def on_minimize(self, event: wx.IconizeEvent) -> None:
@@ -2848,6 +3077,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
 
     def force_close(self) -> None:
         self.is_exiting = True
+        self._cancel_probe()
         self.stop_event.set()
         self.wake_event.set()
         if self.tray_icon is not None:
