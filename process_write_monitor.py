@@ -79,99 +79,22 @@ OPEN_FILE_PRIORITY_KEYWORDS = (
 )
 
 THEME_MODES = [
-    "Light",
-    "Dark",
-    "Solarized Light",
-    "Solarized Dark",
     "Catppuccin Latte",
     "Catppuccin Frappe",
     "Catppuccin Macchiato",
     "Catppuccin Mocha",
+    "Modern Light",
+    "Modern Dark",
     "Nord Snow Storm",
     "Nord Polar Night",
+    "Rose Pine Dawn",
+    "Rose Pine Moon",
+    "Solarized Light",
+    "Solarized Dark",
 ]
 
 THEME_PALETTES: dict[str, dict[str, Any]] = {
-    "light": {
-        "window_bg": (243, 243, 243),
-        "panel_bg": (249, 249, 249),
-        "text_fg": (28, 28, 28),
-        "muted_fg": (95, 95, 95),
-        "input_bg": (253, 253, 253),
-        "input_fg": (28, 28, 28),
-        "list_bg": (255, 255, 255),
-        "list_fg": (28, 28, 28),
-        "detail_bg": (255, 255, 255),
-        "detail_fg": (28, 28, 28),
-        "alert_bg": (254, 226, 226),
-        "alert_fg": (153, 27, 27),
-        "ok_bg": (22, 163, 74),
-        "ok_fg": (255, 255, 255),
-        "warn_bg": (220, 38, 38),
-        "warn_fg": (255, 255, 255),
-        "dark_titlebar": False,
-    },
-    "dark": {
-        "window_bg": (32, 32, 32),
-        "panel_bg": (39, 39, 39),
-        "text_fg": (243, 243, 243),
-        "muted_fg": (175, 175, 175),
-        "input_bg": (253, 253, 253),
-        "input_fg": (28, 28, 28),
-        "list_bg": (28, 28, 28),
-        "list_fg": (235, 235, 235),
-        "detail_bg": (28, 28, 28),
-        "detail_fg": (235, 235, 235),
-        "alert_bg": (92, 24, 28),
-        "alert_fg": (254, 202, 202),
-        "ok_bg": (21, 128, 61),
-        "ok_fg": (255, 255, 255),
-        "warn_bg": (185, 28, 28),
-        "warn_fg": (255, 255, 255),
-        "dark_titlebar": True,
-    },
-    "solarized_light": {
-        # Solarized palette (base3=#fdf6e3, base2=#eee8d5, base01=#586e75, base00=#657b83, green=#859900, red=#dc322f)
-        "window_bg": (253, 246, 227),
-        "panel_bg": (238, 232, 213),
-        "text_fg": (88, 110, 117),
-        "muted_fg": (101, 123, 131),
-        "input_bg": (253, 253, 253),
-        "input_fg": (28, 28, 28),
-        "list_bg": (253, 246, 227),
-        "list_fg": (88, 110, 117),
-        "detail_bg": (253, 246, 227),
-        "detail_fg": (88, 110, 117),
-        "alert_bg": (238, 232, 213),
-        "alert_fg": (220, 50, 47),
-        "ok_bg": (133, 153, 0),
-        "ok_fg": (253, 246, 227),
-        "warn_bg": (220, 50, 47),
-        "warn_fg": (253, 246, 227),
-        "dark_titlebar": False,
-    },
-    "solarized_dark": {
-        # Solarized palette (base03=#002b36, base02=#073642, base0=#839496, base1=#93a1a1, green=#859900, red=#dc322f)
-        "window_bg": (0, 43, 54),
-        "panel_bg": (7, 54, 66),
-        "text_fg": (131, 148, 150),
-        "muted_fg": (147, 161, 161),
-        "input_bg": (253, 253, 253),
-        "input_fg": (28, 28, 28),
-        "list_bg": (0, 43, 54),
-        "list_fg": (131, 148, 150),
-        "detail_bg": (0, 43, 54),
-        "detail_fg": (131, 148, 150),
-        "alert_bg": (7, 54, 66),
-        "alert_fg": (220, 50, 47),
-        "ok_bg": (133, 153, 0),
-        "ok_fg": (253, 246, 227),
-        "warn_bg": (220, 50, 47),
-        "warn_fg": (253, 246, 227),
-        "dark_titlebar": True,
-    },
     "catppuccin_latte": {
-        # Catppuccin Latte (Base=#eff1f5, Mantle=#e6e9ef, Surface0=#ccd0da, Text=#4c4f69, Subtext0=#6c6f85, Green=#40a02b, Red=#d20f39)
         "window_bg": (239, 241, 245),
         "panel_bg": (230, 233, 239),
         "text_fg": (76, 79, 105),
@@ -182,16 +105,15 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (76, 79, 105),
         "detail_bg": (239, 241, 245),
         "detail_fg": (76, 79, 105),
-        "alert_bg": (204, 208, 218),
+        "alert_bg": (239, 241, 245),
         "alert_fg": (210, 15, 57),
         "ok_bg": (64, 160, 43),
         "ok_fg": (239, 241, 245),
-        "warn_bg": (210, 15, 57),
-        "warn_fg": (239, 241, 245),
+        "warn_bg": (246, 214, 222),
+        "warn_fg": (210, 15, 57),
         "dark_titlebar": False,
     },
     "catppuccin_frappe": {
-        # Catppuccin Frappe (Base=#303446, Mantle=#292c3c, Surface0=#414559, Text=#c6d0f5, Subtext0=#a5adce, Green=#a6d189, Red=#e78284)
         "window_bg": (48, 52, 70),
         "panel_bg": (41, 44, 60),
         "text_fg": (198, 208, 245),
@@ -202,16 +124,15 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (198, 208, 245),
         "detail_bg": (48, 52, 70),
         "detail_fg": (198, 208, 245),
-        "alert_bg": (65, 69, 89),
-        "alert_fg": (231, 130, 132),
+        "alert_bg": (48, 52, 70),
+        "alert_fg": (235, 140, 142),
         "ok_bg": (166, 209, 137),
         "ok_fg": (48, 52, 70),
-        "warn_bg": (231, 130, 132),
-        "warn_fg": (48, 52, 70),
+        "warn_bg": (78, 49, 62),
+        "warn_fg": (235, 140, 142),
         "dark_titlebar": True,
     },
     "catppuccin_macchiato": {
-        # Catppuccin Macchiato (Base=#24273a, Mantle=#1e2030, Surface0=#363a4f, Text=#cad3f5, Subtext0=#a5adcb, Green=#a6da95, Red=#ed8796)
         "window_bg": (36, 39, 58),
         "panel_bg": (30, 32, 48),
         "text_fg": (202, 211, 245),
@@ -222,16 +143,15 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (202, 211, 245),
         "detail_bg": (36, 39, 58),
         "detail_fg": (202, 211, 245),
-        "alert_bg": (54, 58, 79),
+        "alert_bg": (36, 39, 58),
         "alert_fg": (237, 135, 150),
         "ok_bg": (166, 218, 149),
         "ok_fg": (36, 39, 58),
-        "warn_bg": (237, 135, 150),
-        "warn_fg": (36, 39, 58),
+        "warn_bg": (68, 40, 56),
+        "warn_fg": (237, 135, 150),
         "dark_titlebar": True,
     },
     "catppuccin_mocha": {
-        # Catppuccin Mocha (Base=#1e1e2e, Mantle=#181825, Surface0=#313244, Text=#cdd6f4, Subtext0=#a6adc8, Green=#a6e3a1, Red=#f38ba8)
         "window_bg": (30, 30, 46),
         "panel_bg": (24, 24, 37),
         "text_fg": (205, 214, 244),
@@ -242,16 +162,53 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (205, 214, 244),
         "detail_bg": (30, 30, 46),
         "detail_fg": (205, 214, 244),
-        "alert_bg": (49, 50, 68),
+        "alert_bg": (30, 30, 46),
         "alert_fg": (243, 139, 168),
         "ok_bg": (166, 227, 161),
         "ok_fg": (30, 30, 46),
-        "warn_bg": (243, 139, 168),
-        "warn_fg": (30, 30, 46),
+        "warn_bg": (64, 37, 56),
+        "warn_fg": (243, 139, 168),
+        "dark_titlebar": True,
+    },
+    "modern_light": {
+        "window_bg": (248, 248, 248),
+        "panel_bg": (255, 255, 255),
+        "text_fg": (59, 59, 59),
+        "muted_fg": (97, 97, 97),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (255, 255, 255),
+        "list_fg": (59, 59, 59),
+        "detail_bg": (255, 255, 255),
+        "detail_fg": (59, 59, 59),
+        "alert_bg": (255, 255, 255),
+        "alert_fg": (199, 46, 15),
+        "ok_bg": (0, 95, 184),
+        "ok_fg": (255, 255, 255),
+        "warn_bg": (253, 226, 222),
+        "warn_fg": (199, 46, 15),
+        "dark_titlebar": False,
+    },
+    "modern_dark": {
+        "window_bg": (24, 24, 24),
+        "panel_bg": (31, 31, 31),
+        "text_fg": (204, 204, 204),
+        "muted_fg": (157, 157, 157),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (31, 31, 31),
+        "list_fg": (204, 204, 204),
+        "detail_bg": (31, 31, 31),
+        "detail_fg": (204, 204, 204),
+        "alert_bg": (31, 31, 31),
+        "alert_fg": (248, 113, 105),
+        "ok_bg": (0, 120, 212),
+        "ok_fg": (255, 255, 255),
+        "warn_bg": (62, 31, 31),
+        "warn_fg": (248, 113, 105),
         "dark_titlebar": True,
     },
     "nord_snow_storm": {
-        # Snow Storm 背景/面板 (#eceff4, #e5e9f0, #d8dee9) + Frost (#5e81ac) / Aurora (#bf616a, #a3be8c)
         "window_bg": (236, 239, 244),
         "panel_bg": (229, 233, 240),
         "text_fg": (46, 52, 64),
@@ -262,16 +219,15 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (46, 52, 64),
         "detail_bg": (216, 222, 233),
         "detail_fg": (46, 52, 64),
-        "alert_bg": (229, 233, 240),
-        "alert_fg": (191, 97, 106),
+        "alert_bg": (216, 222, 233),
+        "alert_fg": (175, 72, 82),
         "ok_bg": (163, 190, 140),
         "ok_fg": (46, 52, 64),
-        "warn_bg": (191, 97, 106),
-        "warn_fg": (236, 239, 244),
+        "warn_bg": (238, 212, 215),
+        "warn_fg": (175, 72, 82),
         "dark_titlebar": False,
     },
     "nord_polar_night": {
-        # Polar Night 背景/面板 (#2e3440, #3b4252, #434c5e, #4c566a) + Frost (#88c0d0) / Aurora (#bf616a, #d08770, #a3be8c)
         "window_bg": (46, 52, 64),
         "panel_bg": (59, 66, 82),
         "text_fg": (236, 239, 244),
@@ -282,12 +238,88 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
         "list_fg": (236, 239, 244),
         "detail_bg": (46, 52, 64),
         "detail_fg": (236, 239, 244),
-        "alert_bg": (76, 86, 106),
-        "alert_fg": (208, 135, 112),
+        "alert_bg": (46, 52, 64),
+        "alert_fg": (225, 145, 120),
         "ok_bg": (163, 190, 140),
         "ok_fg": (46, 52, 64),
-        "warn_bg": (191, 97, 106),
-        "warn_fg": (236, 239, 244),
+        "warn_bg": (74, 48, 56),
+        "warn_fg": (225, 145, 120),
+        "dark_titlebar": True,
+    },
+    "rose_pine_dawn": {
+        "window_bg": (250, 244, 237),
+        "panel_bg": (255, 250, 243),
+        "text_fg": (87, 82, 121),
+        "muted_fg": (121, 117, 147),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (255, 250, 243),
+        "list_fg": (87, 82, 121),
+        "detail_bg": (255, 250, 243),
+        "detail_fg": (87, 82, 121),
+        "alert_bg": (255, 250, 243),
+        "alert_fg": (180, 99, 122),
+        "ok_bg": (40, 105, 131),
+        "ok_fg": (255, 250, 243),
+        "warn_bg": (245, 220, 226),
+        "warn_fg": (180, 99, 122),
+        "dark_titlebar": False,
+    },
+    "rose_pine_moon": {
+        "window_bg": (35, 33, 54),
+        "panel_bg": (42, 39, 63),
+        "text_fg": (224, 222, 244),
+        "muted_fg": (144, 140, 170),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (35, 33, 54),
+        "list_fg": (224, 222, 244),
+        "detail_bg": (35, 33, 54),
+        "detail_fg": (224, 222, 244),
+        "alert_bg": (35, 33, 54),
+        "alert_fg": (235, 111, 146),
+        "ok_bg": (62, 143, 176),
+        "ok_fg": (224, 222, 244),
+        "warn_bg": (68, 37, 58),
+        "warn_fg": (235, 111, 146),
+        "dark_titlebar": True,
+    },
+    "solarized_light": {
+        "window_bg": (253, 246, 227),
+        "panel_bg": (238, 232, 213),
+        "text_fg": (88, 110, 117),
+        "muted_fg": (101, 123, 131),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (253, 246, 227),
+        "list_fg": (88, 110, 117),
+        "detail_bg": (253, 246, 227),
+        "detail_fg": (88, 110, 117),
+        "alert_bg": (253, 246, 227),
+        "alert_fg": (185, 38, 36),
+        "ok_bg": (133, 153, 0),
+        "ok_fg": (253, 246, 227),
+        "warn_bg": (247, 214, 204),
+        "warn_fg": (185, 38, 36),
+        "dark_titlebar": False,
+    },
+    "solarized_dark": {
+        "window_bg": (0, 43, 54),
+        "panel_bg": (7, 54, 66),
+        "text_fg": (131, 148, 150),
+        "muted_fg": (147, 161, 161),
+        "input_bg": (253, 253, 253),
+        "input_fg": (28, 28, 28),
+        "list_bg": (0, 43, 54),
+        "list_fg": (131, 148, 150),
+        "detail_bg": (0, 43, 54),
+        "detail_fg": (131, 148, 150),
+        "alert_bg": (0, 43, 54),
+        "alert_fg": (239, 111, 108),
+        "ok_bg": (133, 153, 0),
+        "ok_fg": (253, 246, 227),
+        "warn_bg": (66, 26, 36),
+        "warn_fg": (239, 111, 108),
         "dark_titlebar": True,
     },
 }
@@ -927,8 +959,8 @@ class ProcessWriteMonitorFrame(wx.Frame):
         self._context_target_svc_display: str = ""
         self._menu_popup_open: bool = False
 
-        self.theme_mode: str = "Light"
-        self.active_theme: str = "light"
+        self.theme_mode: str = "Catppuccin Latte"
+        self.active_theme: str = "catppuccin_latte"
         self.show_cpu: bool = False
         self.show_mem: bool = False
 
@@ -1742,12 +1774,6 @@ class ProcessWriteMonitorFrame(wx.Frame):
             pass
 
     def _resolve_theme_name(self) -> str:
-        if self.theme_mode in ("Dark", "深色"):
-            return "dark"
-        if self.theme_mode == "Solarized Light":
-            return "solarized_light"
-        if self.theme_mode == "Solarized Dark":
-            return "solarized_dark"
         if self.theme_mode == "Catppuccin Latte":
             return "catppuccin_latte"
         if self.theme_mode == "Catppuccin Frappe":
@@ -1756,11 +1782,23 @@ class ProcessWriteMonitorFrame(wx.Frame):
             return "catppuccin_macchiato"
         if self.theme_mode == "Catppuccin Mocha":
             return "catppuccin_mocha"
+        if self.theme_mode == "Modern Light":
+            return "modern_light"
+        if self.theme_mode == "Modern Dark":
+            return "modern_dark"
         if self.theme_mode == "Nord Snow Storm":
             return "nord_snow_storm"
         if self.theme_mode == "Nord Polar Night":
             return "nord_polar_night"
-        return "light"
+        if self.theme_mode == "Rose Pine Dawn":
+            return "rose_pine_dawn"
+        if self.theme_mode == "Rose Pine Moon":
+            return "rose_pine_moon"
+        if self.theme_mode == "Solarized Light":
+            return "solarized_light"
+        if self.theme_mode == "Solarized Dark":
+            return "solarized_dark"
+        return "catppuccin_latte"
 
     def on_theme_changed(self, event: wx.Event) -> None:
         sel = self.theme_choice.GetStringSelection()
@@ -1773,7 +1811,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
         if not force and resolved == self.active_theme:
             return
         self.active_theme = resolved
-        palette = THEME_PALETTES.get(resolved, THEME_PALETTES["light"])
+        palette = THEME_PALETTES.get(resolved, THEME_PALETTES["catppuccin_latte"])
 
         win_bg = wx.Colour(*palette["window_bg"])
         panel_bg = wx.Colour(*palette["panel_bg"])
@@ -2560,7 +2598,7 @@ class ProcessWriteMonitorFrame(wx.Frame):
             return
 
         self._apply_theme(force=False)
-        palette = THEME_PALETTES.get(self.active_theme, THEME_PALETTES["light"])
+        palette = THEME_PALETTES.get(self.active_theme, THEME_PALETTES["catppuccin_latte"])
 
         threshold_bps = self._get_threshold_bytes_per_sec()
         alert_count = 0
